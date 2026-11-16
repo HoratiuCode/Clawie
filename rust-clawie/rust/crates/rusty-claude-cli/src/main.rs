@@ -8,9 +8,11 @@
 )]
 mod init;
 mod input;
+mod mascot;
 mod render;
 mod setup_wizard;
 mod team;
+mod tui;
 mod webui;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -38,8 +40,9 @@ use api::{
 
 use commands::{
     handle_agents_slash_command, handle_mcp_slash_command, handle_plugins_slash_command,
-    handle_skills_slash_command, render_slash_command_help, resume_supported_slash_commands,
-    slash_command_specs, validate_slash_command_input, SlashCommand,
+    handle_skills_slash_command, render_slash_command_help, render_slash_command_help_filtered,
+    resume_supported_slash_commands, slash_command_specs, validate_slash_command_input,
+    SlashCommand,
 };
 use compat_harness::{extract_manifest, UpstreamPaths};
 use crossterm::style::Stylize;
@@ -91,6 +94,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_TARGET: Option<&str> = option_env!("TARGET");
 const GIT_SHA: Option<&str> = option_env!("GIT_SHA");
 const INTERNAL_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+const THINKING_LABEL_INTERVAL: Duration = Duration::from_millis(1_400);
+const THINKING_LABELS: &[&str] = &[
+    "pondering...",
+    "contemplating...",
+    "sketching...",
+    "building...",
+    "debugging...",
+    "polishing...",
+    "got it!",
+];
 const PRIMARY_SESSION_EXTENSION: &str = "jsonl";
 const LEGACY_SESSION_EXTENSION: &str = "json";
 const LATEST_SESSION_REFERENCE: &str = "latest";
@@ -112,7 +125,72 @@ const CLI_OPTION_SUGGESTIONS: &[&str] = &[
     "-p",
 ];
 
+/// Commands that have a real interactive REPL execution path. The shared
+/// manifest also contains compatibility placeholders; those must not appear in
+/// a picker where pressing Enter promises a usable action.
+const REPL_AVAILABLE_SLASH_COMMANDS: &[&str] = &[
+    "help",
+    "status",
+    "sandbox",
+    "compact",
+    "bughunter",
+    "commit",
+    "undo",
+    "pr",
+    "issue",
+    "ultraplan",
+    "teleport",
+    "debug-tool-call",
+    "providers",
+    "model",
+    "permissions",
+    "experimental",
+    "agentic",
+    "clear",
+    "cost",
+    "artifacts",
+    "artifact-create",
+    "artifact-view",
+    "resume",
+    "config",
+    "mcp",
+    "chat",
+    "steer",
+    "follow-up",
+    "btw",
+    "memory",
+    "init",
+    "webui",
+    "diff",
+    "map",
+    "lean",
+    "lean-review",
+    "lean-audit",
+    "lean-debt",
+    "lean-gain",
+    "lean-help",
+    "version",
+    "logout",
+    "export",
+    "session",
+    "plugin",
+    "agents",
+    "team",
+    "skills",
+    "copy",
+    "theme",
+    "plan",
+    "desktop",
+    "exit",
+];
+
 type AllowedToolSet = BTreeSet<String>;
+
+fn thinking_label_at(elapsed: Duration) -> &'static str {
+    let interval_ms = THINKING_LABEL_INTERVAL.as_millis().max(1);
+    let index = (elapsed.as_millis() / interval_ms) as usize % THINKING_LABELS.len();
+    THINKING_LABELS[index]
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -131,6 +209,9 @@ Run `claw --help` for usage."
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(path) = saved_terminal_theme_path() {
+        if let Some(theme) = read_saved_terminal_theme(&path) { set_active_terminal_theme(theme); }
+    }
     sync_provider_preference_for_current_dir();
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args)? {
@@ -170,12 +251,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliAction::Init => run_init()?,
         CliAction::Setup => setup_wizard::run_setup_wizard()?,
         CliAction::WebUi => {
-            let (url, output_dir) = webui::launch()?;
-            println!(
-                "Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         C · Open Web UI / Stop Web Console",
-                output_dir.display()
-            );
-            webui::keep_alive_in_menu_bar(&url);
+            if env::var_os("CLAWIE_WEBUI_DAEMON").is_some() {
+                let (url, output_dir) = webui::launch()?;
+                webui::announce_daemon(&url, &output_dir)?;
+                if env::var_os("CLAWIE_WEBUI_EMBEDDED").is_some() {
+                    loop { std::thread::park(); }
+                } else {
+                    webui::keep_alive_in_menu_bar(&url);
+                }
+            } else {
+                let (url, output_dir) = webui::launch_detached()?;
+                println!("Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         C · Open Web UI / Stop Web Console", output_dir.display());
+            }
         }
         CliAction::Repl {
             model,
@@ -558,7 +645,7 @@ fn parse_direct_slash_cli_action(
             },
         }),
         Ok(Some(SlashCommand::Sandbox)) => Ok(CliAction::Sandbox),
-        Ok(Some(SlashCommand::Providers)) => Ok(CliAction::Providers),
+        Ok(Some(SlashCommand::Providers { .. })) => Ok(CliAction::Providers),
         Ok(Some(SlashCommand::Experimental { mode })) => Ok(CliAction::Experimental { mode }),
         Ok(Some(SlashCommand::Theme { name })) => Ok(CliAction::Theme { name }),
         Ok(Some(SlashCommand::Lean { mode })) => Ok(CliAction::Lean { mode }),
@@ -733,9 +820,35 @@ fn parse_permission_mode_arg(value: &str) -> Result<PermissionMode, String> {
         .map(permission_mode_from_label)
 }
 
+fn saved_terminal_theme_path() -> io::Result<PathBuf> {
+    let cwd = env::current_dir()?;
+    Ok(ConfigLoader::default_for(&cwd).config_home().join("terminal-theme"))
+}
+fn read_saved_terminal_theme(path: &Path) -> Option<TerminalTheme> {
+    fs::read_to_string(path).ok().and_then(|value| TerminalTheme::parse(&value))
+}
+fn save_terminal_theme(path: &Path, theme: TerminalTheme) -> io::Result<()> {
+    use std::io::Write as _;
+    let parent = path.parent().ok_or_else(|| io::Error::other("theme settings have no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temporary = parent.join(format!(".terminal-theme-{}-{unique}.tmp", std::process::id()));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        let mut file = options.open(&temporary)?;
+        writeln!(file, "{}", theme.as_str())?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temporary); }
+    result
+}
+
 fn parse_terminal_theme_arg(value: &str) -> Result<TerminalTheme, String> {
     TerminalTheme::parse(value)
-        .ok_or_else(|| format!("unsupported theme '{value}'. Use clawie1, chrome, or classic."))
+        .ok_or_else(|| format!("unsupported theme '{value}'. Use clawie1, chrome, classic, clawie-red, ocean, mint, or lavender."))
 }
 
 fn permission_mode_from_label(mode: &str) -> PermissionMode {
@@ -807,6 +920,44 @@ fn default_model_for_current_dir() -> String {
             .and_then(parse_provider_preference)
     }))
     .to_string()
+}
+
+fn shared_model_setting() -> Option<String> {
+    let path = runtime::default_config_home().join("settings.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|settings| {
+            settings
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(|model| resolve_model_alias(model).to_string())
+        })
+}
+
+fn persist_shared_model_setting(model: &str) -> io::Result<()> {
+    let config_home = runtime::default_config_home();
+    fs::create_dir_all(&config_home)?;
+    let path = config_home.join("settings.json");
+    let mut settings = fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content).ok()
+        })
+        .unwrap_or_default();
+    settings.insert("model".to_string(), json!(model));
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&serde_json::Value::Object(settings))?,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn fallback_model_for_preference(preference: Option<ProviderKind>) -> &'static str {
@@ -1809,6 +1960,10 @@ fn format_theme_report(theme: TerminalTheme) -> String {
         TerminalTheme::Emoji,
         TerminalTheme::Chrome,
         TerminalTheme::Classic,
+        TerminalTheme::ClawieRed,
+        TerminalTheme::Ocean,
+        TerminalTheme::Mint,
+        TerminalTheme::Lavender,
     ]
     .into_iter()
     .map(|candidate| {
@@ -1836,7 +1991,7 @@ Designs
 
 Usage
   Inspect current theme with /theme
-  Switch themes with /theme <clawie1|chrome|classic>",
+  Switch themes with /theme <clawie1|chrome|classic|clawie-red|ocean|mint|lavender>",
         theme = theme.as_str()
     )
 }
@@ -2008,7 +2163,27 @@ fn format_compact_report(removed: usize, resulting_messages: usize, skipped: boo
 }
 
 fn format_auto_compaction_notice(removed: usize) -> String {
-    format!("[auto-compacted: removed {removed} messages]")
+    format!(
+        "Context compacted automatically · {removed} older messages summarized · continuing in this session"
+    )
+}
+
+fn context_budget_for_model(model: &str) -> u32 {
+    let model_window = builtin_model_definitions()
+        .iter()
+        .find(|definition| definition.model == resolve_model_alias(model))
+        .map_or(128_000, |definition| definition.context_window);
+    model_window.min(runtime::auto_compaction_threshold_from_env())
+}
+
+fn format_compact_suggestion(model: &str, used_input_tokens: u32) -> Option<String> {
+    let budget = context_budget_for_model(model);
+    let warning_at = budget.saturating_mul(80) / 100;
+    (used_input_tokens >= warning_at).then(|| {
+        format!(
+            "Context is nearly full ({used_input_tokens}/{budget} tokens)\n  Run             /compact\n  Result          summarize older chat and continue in this same session"
+        )
+    })
 }
 
 fn parse_git_status_metadata(status: Option<&str>) -> (Option<PathBuf>, Option<String>) {
@@ -2215,10 +2390,13 @@ fn run_resume_command(
                 message: Some(format_cost_report(usage)),
             })
         }
-        SlashCommand::Providers => Ok(ResumeCommandOutcome {
+        SlashCommand::Providers { provider: None } => Ok(ResumeCommandOutcome {
             session: session.clone(),
             message: Some(format_providers_report()),
         }),
+        SlashCommand::Providers { provider: Some(provider) } => Err(
+            format!("provider credentials can only be changed in an active TUI session: /providers {provider}").into()
+        ),
         SlashCommand::Experimental { mode } => {
             let mode = normalize_experimental_mode(mode.as_deref()).map_err(std::io::Error::other)?;
             let enabled = match mode {
@@ -2491,11 +2669,67 @@ fn run_resume_command(
     }
 }
 
+fn clip_terminal_text(value: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if width == 0 { return String::new(); }
+    let clean: String = value.chars().filter(|ch| !ch.is_control()).collect();
+    if unicode_width::UnicodeWidthStr::width(clean.as_str()) <= width { return clean; }
+    let mut output = String::new();
+    let mut used = 0;
+    for ch in clean.chars() {
+        let cells = ch.width().unwrap_or(0);
+        if used + cells > width.saturating_sub(1) { break; }
+        output.push(ch); used += cells;
+    }
+    output.push('…');
+    output
+}
+
+fn session_tab_title(session: &Session, preview: Option<&str>) -> Option<String> {
+    let text = session.messages.iter()
+        .filter(|message| message.role == MessageRole::User)
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block { ContentBlock::Text { text } => Some(text.as_str()), _ => None })
+        .find(|text| !text.trim().is_empty())
+        .or_else(|| preview.filter(|text| !text.trim().is_empty()))?;
+    let title = text.split_whitespace().take(8).collect::<Vec<_>>().join(" ");
+    Some(title.chars().filter(|ch| !ch.is_control()).take(120).collect())
+}
+
+fn workspace_approval_matches(workspace: &Path, approved: Option<&Path>) -> bool {
+    approved.and_then(|path| path.canonicalize().ok())
+        .zip(workspace.canonicalize().ok())
+        .is_some_and(|(approved, workspace)| approved == workspace)
+}
+
 fn run_repl(
     model: String,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal()
+        && env::var_os("CLAWIE_TUI_CHILD").is_none()
+        && env::var_os("CLAWIE_NO_TUI").is_none()
+    {
+        return tui::run();
+    }
+    let workspace = env::current_dir()?.canonicalize()?;
+    let approved_folder = env::var_os("CLAWIE_TUI_APPROVED_FOLDER").map(PathBuf::from);
+    env::remove_var("CLAWIE_TUI_APPROVED_FOLDER");
+    let inherited_approval = env::var("CLAWIE_TUI_CHILD").as_deref() == Ok("1")
+        && workspace_approval_matches(&workspace, approved_folder.as_deref());
+    if !inherited_approval && !confirm_workspace_access()? {
+        println!("Clawie closed. Folder access was not approved.");
+        return Ok(());
+    }
+    // Report approval as soon as it happens, including during slow startup.
+    if let Some(path) = env::var_os("CLAWIE_TUI_STATUS") {
+        let path = PathBuf::from(path);
+        let temporary = path.with_extension("tmp");
+        let value = json!({"folder": workspace.display().to_string(), "workspace_approved": true});
+        if fs::write(&temporary, value.to_string()).is_ok() { let _ = fs::rename(temporary, path); }
+    }
+
     let mut cli = LiveCli::new(model, true, allowed_tools, permission_mode)?;
     let mut editor = input::LineEditor::new(
         input::prompt_prefix(),
@@ -2505,7 +2739,7 @@ fn run_repl(
     if io::stdout().is_terminal() {
         let load_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
         for frame in load_frames {
-            print!("\r\x1b[2K  \x1b[31m{frame}\x1b[0m \x1b[2mLoading Clawie workspace…\x1b[0m");
+            print!("\r\x1b[2K  \x1b[38;5;208m{frame}\x1b[0m \x1b[2mLoading Clawie workspace…\x1b[0m");
             let _ = io::stdout().flush();
             thread::sleep(Duration::from_millis(45));
         }
@@ -2523,20 +2757,32 @@ fn run_repl(
         let mut stdout = io::stdout();
         let _ = animate_phantom_square_separator(
             &mut stdout,
-            22,
+            12,
             18,
             Duration::from_millis(28),
         );
-        println!("{help}");
+        // Keep the shortcut hint out of the persistent transcript. The
+        // composer remains self-explanatory through slash completion and the
+        // transient startup banner should not reappear after a submission.
+        let _ = help;
         let _ = io::stdout().flush();
     } else {
         println!("{}", cli.startup_banner());
     }
 
     loop {
+        if cli.sync_model_from_shared_settings()? {
+            editor.set_model(&cli.model);
+        }
         editor.set_completions(cli.repl_completion_candidates().unwrap_or_default());
-        match editor.read_line()? {
+        cli.write_tui_status(true, None);
+        let outcome = editor.read_line()?;
+        cli.write_tui_status(false, None);
+        match outcome {
             input::ReadOutcome::Submit(input) => {
+                if cli.sync_model_from_shared_settings()? {
+                    editor.set_model(&cli.model);
+                }
                 let trimmed = input.trim().to_string();
                 if trimmed.is_empty() {
                     continue;
@@ -2554,6 +2800,7 @@ fn run_repl(
                         if cli.handle_repl_command(command)? {
                             cli.persist_session()?;
                         }
+                        editor.set_model(&cli.model);
                         continue;
                     }
                     Ok(None) => {}
@@ -2562,15 +2809,20 @@ fn run_repl(
                         continue;
                     }
                 }
+                cli.write_tui_status(false, Some(&trimmed));
                 editor.push_history(input);
-                cli.run_turn(&trimmed)?;
+                cli.run_turn(&trimmed, false)?;
                 cli.drain_queued_turns()?;
             }
             input::ReadOutcome::FollowUp(input) => {
+                if cli.sync_model_from_shared_settings()? {
+                    editor.set_model(&cli.model);
+                }
                 let trimmed = input.trim().to_string();
                 if trimmed.is_empty() {
                     continue;
                 }
+                cli.write_tui_status(false, Some(&trimmed));
                 editor.push_history(input);
                 cli.enqueue_follow_up(trimmed);
                 cli.drain_queued_turns()?;
@@ -2584,6 +2836,58 @@ fn run_repl(
     }
 
     Ok(())
+}
+
+fn confirm_workspace_access() -> io::Result<bool> {
+    let workspace = env::current_dir()?
+        .canonicalize()
+        .unwrap_or_else(|_| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    if !io::stdin().is_terminal() {
+        eprintln!(
+            "Clawie needs an interactive terminal to approve Mac access.\n  Starting folder  {}",
+            workspace.display()
+        );
+        return Ok(false);
+    }
+
+    let mut stdout = io::stdout();
+    animate_phantom_square_separator(&mut stdout, 22, 8, Duration::from_millis(24))?;
+    writeln!(stdout, "{}", format_workspace_access_card(&workspace))?;
+    write!(
+        stdout,
+        "  \x1b[38;5;208m◆\x1b[0m  Allow Clawie to continue?  \x1b[1;38;5;255m[y] YES\x1b[0m    \x1b[2m[N] CLOSE\x1b[0m  \x1b[38;5;208m›\x1b[0m "
+    )?;
+    stdout.flush()?;
+
+    let mut response = String::new();
+    if io::stdin().read_line(&mut response)? == 0 {
+        return Ok(false);
+    }
+
+    let approved = workspace_access_response_allows(&response);
+    if approved {
+        clear_workspace_access_screen(&mut stdout)?;
+    }
+    Ok(approved)
+}
+
+fn workspace_access_response_allows(response: &str) -> bool {
+    matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn clear_workspace_access_screen(stdout: &mut impl Write) -> io::Result<()> {
+    write!(stdout, "\x1b[2J\x1b[H")?;
+    stdout.flush()
+}
+
+fn format_workspace_access_card(workspace: &Path) -> String {
+    let rail = "\x1b[38;5;208m┃\x1b[0m";
+    let accent = phantom_square_bar(8);
+    format!(
+        "\n  {accent}  \x1b[1;38;5;255mCLAWIE · MAC ACCESS\x1b[0m  {accent}\n\n  {rail}  \x1b[1;38;5;255mSTARTING FOLDER\x1b[0m\n  {rail}  {}\n  {rail}\n  {rail}  \x1b[1;38;5;255mACCESS\x1b[0m  work with files and tools across this Mac\n  {rail}  \x1b[1;38;5;255mSESSION\x1b[0m  approval applies until Clawie closes\n  {rail}  \x1b[1;38;5;255mSYSTEM\x1b[0m  macOS privacy protections still apply\n  {rail}\n  \x1b[38;5;208m  ╰─\x1b[0m  Nothing starts until you approve.\n",
+        workspace.display().to_string().bold().white(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -3531,107 +3835,34 @@ impl LiveCli {
         );
         let theme = active_terminal_theme();
 
-        // CLAWIE wordmark only — left claw glyph removed.
-        let logo_lines = [
-            r"  ██████╗██╗      █████╗ ██╗    ██╗██╗███████╗",
-            r"  ██╔════╝██║     ██╔══██╗██║    ██║██║██╔════╝",
-            r"  ██║     ██║     ███████║██║ █╗ ██║██║█████╗  ",
-            r"  ██║     ██║     ██╔══██║██║███╗██║██║██╔══╝  ",
-            r"  ╚██████╗███████╗██║  ██║╚███╔███╔╝██║███████╗",
-            r"   ╚═════╝╚══════╝╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝╚══════╝",
-        ];
-
-        // Little red phantom squares instead of long dash runs beside the title.
-        let bar = phantom_square_bar(14);
-        let status_line = format!("  {bar}{}{bar}", " CLAWIE v0.2.0i ".bold());
-
-        let model_val = self.model.clone();
-        let perm_val = self.permission_mode.as_str().to_string();
-        let theme_val = theme.as_str().to_string();
-        let ws_val = workspace;
-
-        let raw_lines = [
-            format!("  Model        {}", model_val),
-            format!("  Permissions  {}", perm_val),
-            format!("  Theme        {}", theme_val),
-            format!("  Workspace    {}", ws_val),
-        ];
-
-        let max_raw_len = raw_lines.iter().map(|l| l.len()).max().unwrap_or(0);
-
-        let user_name = self
-            .load_terminal_user_name()
-            .unwrap_or_else(|| "developer".to_string());
-        let greetings = [
-            format!("Hello {}, how is your day going?", user_name),
-            format!(
-                "Ready to code? Let's build something awesome, {}!",
-                user_name
-            ),
-            format!("Work, work! Let's ship some code. 🚀"),
-            format!("Happy coding, {}! What are we building today?", user_name),
-            format!("Focus mode active. Let's do this! ✨"),
-        ];
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let index = (nanos % greetings.len() as u128) as usize;
-
-        let right_lines = [
-            "".to_string(),
-            format!("  {}", greetings[index].clone().italic().white()),
-            "".to_string(),
-            "".to_string(),
-        ];
-
-        let mut metadata_lines = Vec::new();
-        for i in 0..4 {
-            let label = match i {
-                0 => "Model",
-                1 => "Permissions",
-                2 => "Theme",
-                _ => "Workspace",
-            };
-            let val = match i {
-                0 => &model_val,
-                1 => &perm_val,
-                2 => &theme_val,
-                _ => &ws_val,
-            };
-
-            let raw_len = format!("  {:<12} {}", label, val).len();
-            let padding_len = max_raw_len.saturating_sub(raw_len);
-            let padding = " ".repeat(padding_len);
-
-            let padded_label = format!("{:<12}", label);
-            let styled_line = format!(
-                "  {} {}{}{}{}",
-                padded_label.dim(),
-                val.as_str().white(),
-                padding,
-                " │".dim(),
-                right_lines[i]
-            );
-            metadata_lines.push(styled_line);
+        let art = mascot::terminal_lines(theme);
+        let guidance = if env::var_os("CLAWIE_TUI_CHILD").is_some() {
+            "Click a control or start typing"
+        } else { "Type a prompt to get started" };
+        let columns = crossterm::terminal::size().map_or(80, |(width, _)| usize::from(width));
+        let mut body = String::from("\n");
+        if columns >= 64 {
+            let workspace = clip_terminal_text(&workspace, columns.saturating_sub(40));
+            let details = [
+                String::new(),
+                format!("{}  {}", "CLAWIE".bold().white(), format!("v{VERSION}").dim()),
+                "Your coding workspace".white().to_string(),
+                guidance.dim().to_string(),
+                String::new(),
+                format!("{}  {}", "Workspace".dim(), workspace.as_str().white()),
+                format!("{}  {}", "Permissions".dim(), self.permission_mode.as_str().white()),
+            ];
+            for (pixels, label) in art.iter().zip(details) {
+                body.push_str(&format!("  {pixels}  {label}\n"));
+            }
+        } else {
+            if columns >= 20 {
+                for pixels in &art { body.push_str(&format!("  {pixels}\n")); }
+            }
+            let workspace = clip_terminal_text(&workspace, columns.saturating_sub(14));
+            let permission = clip_terminal_text(self.permission_mode.as_str(), columns.saturating_sub(16));
+            body.push_str(&format!("\n  {}  {}\n  {}  {}\n  {}  {}\n", "CLAWIE".bold().white(), format!("v{VERSION}").dim(), "Workspace".dim(), workspace.as_str().white(), "Permissions".dim(), permission.as_str().white()));
         }
-
-        let mut body = String::new();
-        body.push_str("\n");
-        for line in logo_lines {
-            body.push_str(&format!(
-                "{}\n",
-                line.to_string().with(theme.banner_color())
-            ));
-        }
-        body.push_str("\n");
-        body.push_str(&format!("{status_line}\n\n"));
-
-        for line in metadata_lines {
-            body.push_str(&format!("{line}\n"));
-        }
-        // Trailing blank line before the animated phantom separator.
         body.push('\n');
 
         let help = "  \x1b[2mtype\x1b[0m \x1b[1m/help\x1b[0m \x1b[2mfor commands ·\x1b[0m \x1b[1m/status\x1b[0m \x1b[2mfor context ·\x1b[0m \x1b[1mtab\x1b[0m \x1b[2mmenu ·\x1b[0m \x1b[1mshift+enter\x1b[0m \x1b[2mnewline\x1b[0m"
@@ -3679,7 +3910,7 @@ impl LiveCli {
         Ok(())
     }
 
-    fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_turn(&mut self, input: &str, fail_on_error: bool) -> Result<(), Box<dyn std::error::Error>> {
         let turn_started = Instant::now();
         let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true)?;
         let renderer = TerminalRenderer::new();
@@ -3700,18 +3931,22 @@ impl LiveCli {
         }
 
         release_spinner();
-        let thinking_label = "Thinking...";
         let thinking_done = Arc::new(AtomicBool::new(false));
         let thinking_done_for_thread = Arc::clone(&thinking_done);
         let spinner_handle = thread::spawn(move || -> io::Result<()> {
             let mut spinner = Spinner::new();
             let mut stdout = io::stdout();
+            let thinking_started = Instant::now();
             while !thinking_done_for_thread.load(Ordering::Relaxed) {
                 // Exit early once reply owns the terminal.
                 if spinner_is_held() {
                     break;
                 }
-                spinner.tick(thinking_label, &spinner_theme, &mut stdout)?;
+                spinner.tick(
+                    thinking_label_at(thinking_started.elapsed()),
+                    &spinner_theme,
+                    &mut stdout,
+                )?;
                 thread::sleep(Duration::from_millis(70));
             }
             Ok(())
@@ -3746,6 +3981,11 @@ impl LiveCli {
                         &mut stdout,
                         &format_auto_compaction_notice(event.removed_message_count),
                     );
+                } else if let Some(suggestion) =
+                    format_compact_suggestion(&self.model, summary.usage.input_tokens)
+                {
+                    let _guard = lock_stdout();
+                    let _ = write_term_line(&mut stdout, &suggestion);
                 }
                 let visible_reply = final_assistant_text_or_fallback(input, &summary);
                 if !visible_reply.trim().is_empty()
@@ -3793,6 +4033,9 @@ impl LiveCli {
                     &format_turn_footer(turn_started.elapsed(), 0, 0, true),
                 );
                 let _ = write_term_blank(&mut stdout);
+                if fail_on_error {
+                    return Err(Box::new(error));
+                }
                 Ok(())
             }
         }
@@ -3840,7 +4083,7 @@ impl LiveCli {
     fn drain_queued_turns(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         while let Some(message) = self.steer_queue.pop_front() {
             println!("Steer\n  Running queued message");
-            self.run_turn(&message)?;
+            self.run_turn(&message, false)?;
         }
 
         while self.steer_queue.is_empty() {
@@ -3848,7 +4091,7 @@ impl LiveCli {
                 break;
             };
             println!("BTW\n  Applying queued note");
-            self.run_turn(&note)?;
+            self.run_turn(&note, false)?;
         }
 
         while self.steer_queue.is_empty() && self.btw_queue.is_empty() {
@@ -3856,7 +4099,7 @@ impl LiveCli {
                 break;
             };
             println!("Follow-up\n  Running queued message");
-            self.run_turn(&message)?;
+            self.run_turn(&message, false)?;
         }
 
         Ok(())
@@ -3868,7 +4111,7 @@ impl LiveCli {
         output_format: CliOutputFormat,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match output_format {
-            CliOutputFormat::Text => self.run_turn(input),
+            CliOutputFormat::Text => self.run_turn(input, true),
             CliOutputFormat::Json => self.run_prompt_json(input),
         }
     }
@@ -3967,8 +4210,12 @@ impl LiveCli {
                 self.compact()?;
                 false
             }
-            SlashCommand::Providers => {
-                print_providers_report();
+            SlashCommand::Providers { provider } => {
+                if let Some(provider) = provider {
+                    self.set_provider_credentials(&provider)?;
+                } else {
+                    print_providers_report();
+                }
                 false
             }
             SlashCommand::Model { model } => self.set_model(model)?,
@@ -4103,12 +4350,11 @@ impl LiveCli {
                 false
             }
             SlashCommand::WebUi => {
-                let (url, output_dir) = webui::launch()?;
+                let (url, output_dir) = webui::launch_detached()?;
                 println!(
                     "Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         C · Open Web UI / Stop Web Console",
                     output_dir.display()
                 );
-                webui::keep_alive_in_menu_bar(&url);
                 false
             }
             SlashCommand::Diff => {
@@ -4256,6 +4502,30 @@ impl LiveCli {
         Ok(())
     }
 
+    fn write_tui_status(&self, idle: bool, preview: Option<&str>) {
+        let Some(path) = env::var_os("CLAWIE_TUI_STATUS") else { return; };
+        let usage = self.runtime.usage().cumulative_usage();
+        let cost = pricing_for_model(&self.model).map(|pricing|
+            usage.estimate_cost_usd_with_pricing(pricing).total_cost_usd());
+        let (servers, pending) = self.runtime.mcp_state.as_ref()
+            .and_then(|state| state.lock().ok())
+            .map(|mut state| {
+                let pending = state.pending_servers.clone();
+                let servers: Vec<_> = state.manager.connected_server_names().into_iter()
+                    .filter(|name| !pending.contains(name)).collect();
+                (servers, pending)
+            })
+            .unwrap_or_default();
+        let title = session_tab_title(self.runtime.session(), preview);
+        let value = json!({"model": self.model, "tokens": usage.total_tokens(),
+            "cost": cost, "turns": self.runtime.usage().turns(),
+            "folder": env::current_dir().ok().map(|p| p.display().to_string()),
+            "servers": servers, "pending": pending, "idle": idle, "title": title, "theme": active_terminal_theme().as_str(), "workspace_approved": true});
+        let path = PathBuf::from(path);
+        let temporary = path.with_extension("tmp");
+        if fs::write(&temporary, value.to_string()).is_ok() { let _ = fs::rename(temporary, path); }
+    }
+
     fn print_status(&self) {
         let cumulative = self.runtime.usage().cumulative_usage();
         let latest = self.runtime.usage().current_turn_usage();
@@ -4315,10 +4585,31 @@ impl LiveCli {
             return Ok(false);
         }
 
+        // Switching from chat also switches provider credentials when the
+        // target model belongs to another provider. The key is requested
+        // securely only when it is not already configured.
+        if !ensure_provider_credentials_for_model(&model)? {
+            return Ok(false);
+        }
+
+        self.model = model.clone();
+        persist_shared_model_setting(&model)?;
         println!(
-            "Model switching is disabled in Clawie.\n  Active model     {}\n  Requested model  {}\n  Usage            /model to inspect current model",
-            self.model, model
+            "Model\n  • active model set to {model}\n  • synced with Clawie Web UI"
         );
+        Ok(true)
+    }
+
+    fn sync_model_from_shared_settings(
+        &mut self,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(model) = shared_model_setting() else {
+            return Ok(false);
+        };
+        if model == self.model {
+            return Ok(false);
+        }
+        self.model = model.clone();
         Ok(true)
     }
 
@@ -4375,14 +4666,51 @@ impl LiveCli {
 
         let next = parse_terminal_theme_arg(&name)?;
         let previous = active_terminal_theme();
+        save_terminal_theme(&saved_terminal_theme_path()?, next)?;
         if previous == next {
             println!("{}", format_theme_report(next));
             return Ok(false);
         }
 
         set_active_terminal_theme(next);
-        println!("{}", format_theme_switch_report(previous, next));
+        if io::stdout().is_terminal() {
+            let (banner, _) = self.startup_banner_parts();
+            print!("\x1b[2J\x1b[H{banner}");
+            println!("  Theme: {}", next.as_str());
+            io::stdout().flush()?;
+        } else {
+            println!("{}", format_theme_switch_report(previous, next));
+        }
         Ok(false)
+    }
+
+    fn set_provider_credentials(&mut self, provider: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if matches!(provider.trim().to_ascii_lowercase().as_str(), "nous" | "nous research" | "nous-research" | "nousresearch") {
+            let Some(api_key) = prompt_for_api_key("Nous Research", "NOUS_API_KEY")? else {
+                println!("Provider update cancelled. No API key was provided.");
+                return Ok(());
+            };
+            env::set_var("NOUS_API_KEY", &api_key);
+            let saved_path = persist_provider_api_key("NOUS_API_KEY", &api_key)?;
+            println!("Saved Nous Research API key to {}. Use /model to choose a Nous model.", saved_path.display());
+            return Ok(());
+        }
+        let kind = provider_kind_from_name(provider)
+            .ok_or_else(|| format!("unsupported provider '{provider}'. Use /providers to list providers."))?;
+        let metadata = builtin_model_definitions()
+            .into_iter()
+            .find(|model| model.provider == kind)
+            .ok_or_else(|| format!("no API-key configuration is available for {provider}"))?;
+        let label = provider_label(kind);
+        let Some(api_key) = prompt_for_api_key(label, metadata.auth_env)? else {
+            println!("Provider update cancelled. No API key was provided.");
+            return Ok(());
+        };
+        env::set_var(metadata.auth_env, &api_key);
+        let saved_path = persist_provider_api_key(metadata.auth_env, &api_key)?;
+        env::set_var(PROVIDER_PREFERENCE_ENV, provider_key_for_kind(kind));
+        println!("Saved {label} API key for {} to {}. Use /model to choose its models.", metadata.auth_env, saved_path.display());
+        Ok(())
     }
 
     fn set_lean(&mut self, mode: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
@@ -5255,6 +5583,9 @@ fn session_clear_backup_path(session_path: &Path) -> PathBuf {
 }
 
 fn render_repl_help() -> String {
+    let available_help = render_slash_command_help_filtered(|spec| {
+        REPL_AVAILABLE_SLASH_COMMANDS.contains(&spec.name)
+    });
     [
         "REPL".to_string(),
         "  /exit                Quit the REPL".to_string(),
@@ -5267,7 +5598,7 @@ fn render_repl_help() -> String {
         "  Resume latest        /resume latest".to_string(),
         "  Browse sessions      /session list".to_string(),
         String::new(),
-        render_slash_command_help(),
+        available_help,
     ]
     .join(
         "
@@ -6059,6 +6390,14 @@ fn build_system_prompt() -> Result<Vec<String>, Box<dyn std::error::Error>> {
     )?;
     sections.push(
         "When the user is discussing a change request, you may inspect folders, open files, and modify workspace files directly whenever that is the clearest way to complete the task. Use the available search and file-edit tools instead of only describing hypothetical edits."
+            .to_string(),
+    );
+    sections.push(
+        "When a request cannot be completed correctly without one essential missing choice, use AskUserQuestion instead of guessing or asking in plain prose. Ask one focused question and provide 2-4 concise, mutually distinct options that are useful answers, with the recommended option first when there is one. Do not ask when a safe, reasonable assumption will keep the work moving. The interface always lets the user type a custom answer."
+            .to_string(),
+    );
+    sections.push(
+        "After you modify code, and the user has not already told you whether to test it, use AskUserQuestion before finishing: ask whether they want the modification tested. Offer these useful choices when applicable: Run recommended tests, Run the full test suite, and Skip for now. If the user already requested tests, run them without asking again. If they choose a test option, execute it in the same session and report the real result."
             .to_string(),
     );
     sections.push(
@@ -7543,6 +7882,9 @@ fn slash_command_completion_candidates_with_sessions(
     let mut completions = BTreeSet::new();
 
     for spec in slash_command_specs() {
+        if !REPL_AVAILABLE_SLASH_COMMANDS.contains(&spec.name) {
+            continue;
+        }
         completions.insert(format!("/{}", spec.name));
         for alias in spec.aliases {
             completions.insert(format!("/{alias}"));
@@ -7560,6 +7902,8 @@ fn slash_command_completion_candidates_with_sessions(
         "/config plugins",
         "/mcp ",
         "/mcp list",
+        "/mcp connect filesystem",
+        "/mcp connect memory",
         "/mcp show ",
         "/export ",
         "/issue ",
@@ -7572,6 +7916,10 @@ fn slash_command_completion_candidates_with_sessions(
         "/theme clawie1",
         "/theme chrome",
         "/theme classic",
+        "/theme clawie-red",
+        "/theme ocean",
+        "/theme mint",
+        "/theme lavender",
         "/experimental ",
         "/experimental status",
         "/experimental on",
@@ -8560,7 +8908,7 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  --theme THEME              Set clawie1, chrome, or classic terminal design"
+        "  --theme THEME              Set clawie1, chrome, classic, clawie-red, ocean, mint, or lavender"
     )?;
     writeln!(
         out,
@@ -8632,12 +8980,49 @@ fn print_help() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_theme_is_saved_and_invalid_values_are_ignored() {
+        let root = temp_dir();
+        let path = root.join("terminal-theme");
+        assert_eq!(super::read_saved_terminal_theme(&path), None);
+        super::save_terminal_theme(&path, super::TerminalTheme::Chrome).unwrap();
+        assert_eq!(super::read_saved_terminal_theme(&path), Some(super::TerminalTheme::Chrome));
+        super::save_terminal_theme(&path, super::TerminalTheme::ClawieRed).unwrap();
+        assert_eq!(super::read_saved_terminal_theme(&path), Some(super::TerminalTheme::ClawieRed));
+        fs::write(&path, "invalid").unwrap();
+        assert_eq!(super::read_saved_terminal_theme(&path), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_approval_is_limited_to_the_same_folder() {
+        let root = temp_dir();
+        let first = root.join("first"); let second = root.join("second");
+        fs::create_dir_all(&first).unwrap(); fs::create_dir_all(&second).unwrap();
+        assert!(super::workspace_approval_matches(&first, Some(&first.join("."))));
+        assert!(!super::workspace_approval_matches(&second, Some(&first)));
+        assert!(!super::workspace_approval_matches(&first, None));
+        assert!(!super::workspace_approval_matches(&first, Some(&root.join("missing"))));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tab_title_uses_first_conversation_and_preview() {
+        let mut session = super::Session::new();
+        assert_eq!(super::session_tab_title(&session, None), None);
+        assert_eq!(super::session_tab_title(&session, Some("  Build   a site  ")), Some("Build a site".into()));
+        session.push_user_text("Fix the payment checkout").unwrap();
+        session.push_user_text("Then add a receipt").unwrap();
+        assert_eq!(super::session_tab_title(&session, Some("Another prompt")), Some("Fix the payment checkout".into()));
+    }
+
     use super::{
         build_runtime_plugin_state_with_loader, build_runtime_with_plugin_state,
         cli_api_adapter_for_model, create_managed_session_handle, describe_tool_progress,
         expand_file_mentions_with_roots, extract_file_mentions, filter_tool_specs,
         final_assistant_text_or_fallback, format_bughunter_report, format_commit_preflight_report,
-        format_commit_skipped_report, format_compact_report, format_cost_report,
+        format_commit_skipped_report, format_compact_report, format_compact_suggestion,
+        format_cost_report,
         format_experimental_report, format_internal_prompt_progress_line, format_issue_report,
         format_model_report, format_model_switch_report, format_permissions_report,
         format_permissions_switch_report, format_pr_report, format_providers_report,
@@ -8651,10 +9036,12 @@ mod tests {
         render_repl_help, render_resume_usage, resolve_config_value, resolve_model_alias,
         resolve_session_reference, response_to_events, resume_supported_slash_commands,
         run_resume_command, slash_command_completion_candidates_with_sessions, status_context,
+        thinking_label_at,
         upsert_export_line, validate_no_args, write_mcp_server_fixture, write_structured_reply,
         ApiRequest, CliAction, CliApiAdapter, CliOutputFormat, CliToolExecutor,
         CodexCliRuntimeClient, GitWorkspaceSummary, InternalPromptProgressEvent,
         InternalPromptProgressState, LiveCli, SlashCommand, StatusUsage, TokenUsage, DEFAULT_MODEL,
+        REPL_AVAILABLE_SLASH_COMMANDS, THINKING_LABEL_INTERVAL, THINKING_LABELS,
     };
     use crate::render::{
         active_terminal_theme, set_active_terminal_theme, TerminalRenderer, TerminalTheme,
@@ -8722,6 +9109,30 @@ mod tests {
             .expect("time should be after epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("rusty-claude-cli-{nanos}"))
+    }
+
+    #[test]
+    fn thinking_labels_rotate_during_active_work() {
+        assert_eq!(thinking_label_at(Duration::ZERO), "pondering...");
+        assert_eq!(
+            thinking_label_at(THINKING_LABEL_INTERVAL),
+            "contemplating..."
+        );
+        assert_eq!(
+            thinking_label_at(THINKING_LABEL_INTERVAL * 3),
+            "building..."
+        );
+        assert_eq!(
+            thinking_label_at(THINKING_LABEL_INTERVAL * 6),
+            "got it!"
+        );
+        assert!(THINKING_LABELS.contains(&"contemplating..."));
+        assert!(THINKING_LABELS.contains(&"debugging..."));
+        assert!(THINKING_LABELS.contains(&"got it!"));
+        assert_eq!(
+            thinking_label_at(THINKING_LABEL_INTERVAL * THINKING_LABELS.len() as u32),
+            "pondering..."
+        );
     }
 
     #[test]
@@ -8936,6 +9347,36 @@ mod tests {
     }
 
     #[test]
+    fn workspace_access_requires_explicit_approval() {
+        assert!(super::workspace_access_response_allows("y"));
+        assert!(super::workspace_access_response_allows(" YES \n"));
+        assert!(!super::workspace_access_response_allows(""));
+        assert!(!super::workspace_access_response_allows("no"));
+        assert!(!super::workspace_access_response_allows("continue"));
+    }
+
+    #[test]
+    fn workspace_access_card_uses_clawie_red_visual_language() {
+        let rendered = super::format_workspace_access_card(Path::new("/tmp/clawie-project"));
+        let plain = strip_test_ansi(&rendered);
+
+        assert!(rendered.contains("\x1b[31m"));
+        assert!(plain.contains("CLAWIE · MAC ACCESS"));
+        assert!(plain.contains("/tmp/clawie-project"));
+        assert!(plain.contains("ACCESS"));
+        assert!(plain.contains("across this Mac"));
+        assert!(plain.contains("macOS privacy protections still apply"));
+        assert!(plain.contains("Nothing starts until you approve."));
+    }
+
+    #[test]
+    fn approved_workspace_access_clears_the_permission_screen() {
+        let mut output = Vec::new();
+        super::clear_workspace_access_screen(&mut output).expect("screen should clear");
+        assert_eq!(output, b"\x1b[2J\x1b[H");
+    }
+
+    #[test]
     fn default_permission_mode_uses_project_config_when_env_is_unset() {
         let _guard = env_lock();
         let root = temp_dir();
@@ -9033,6 +9474,24 @@ mod tests {
         std::fs::remove_dir_all(root).expect("temp config root should clean up");
 
         assert_eq!(resolved, "gpt-4.1-mini");
+    }
+
+    #[test]
+    fn terminal_model_setting_round_trips_through_shared_webui_config() {
+        let _guard = env_lock();
+
+        super::persist_shared_model_setting("claude-sonnet-4-6")
+            .expect("shared model should persist");
+
+        assert_eq!(
+            super::shared_model_setting().as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        let settings = std::fs::read_to_string(
+            runtime::default_config_home().join("settings.json"),
+        )
+        .expect("shared settings should exist");
+        assert!(settings.contains("\"model\": \"claude-sonnet-4-6\""));
     }
 
     #[test]
@@ -9577,9 +10036,36 @@ mod tests {
         assert!(help.contains("/agents"));
         assert!(help.contains("/skills"));
         assert!(help.contains("/theme [clawie1|chrome|classic]"));
+        assert!(help.contains("/plan [show|clear|<goal>]"));
+        assert!(help.contains("/copy [last|all|code]"));
+        assert!(help.contains("/team [init|spawn|assign|run|status|context|ready|merge|help]"));
+        assert!(help.contains("/chat"));
         assert!(help.contains("/exit"));
+        assert!(!help.contains("/doctor"));
+        assert!(!help.contains("/run <command>"));
         assert!(help.contains("Auto-save            ~/.claw/sessions/<session-id>.jsonl"));
         assert!(help.contains("Resume latest        /resume latest"));
+    }
+
+    #[test]
+    fn every_command_shown_in_the_repl_picker_has_an_execution_path() {
+        let required_argument_commands = ["teleport", "resume", "steer", "follow-up", "btw"];
+        for name in REPL_AVAILABLE_SLASH_COMMANDS {
+            let spec = commands::slash_command_specs()
+                .iter()
+                .find(|spec| spec.name == *name)
+                .unwrap_or_else(|| panic!("missing slash command spec for /{name}"));
+            let parsed = SlashCommand::parse(&format!("/{}", spec.name));
+            match parsed {
+                Ok(Some(SlashCommand::Unknown(value))) => {
+                    panic!("/{value} is listed but has no parser or execution path")
+                }
+                Ok(Some(_)) => {}
+                Err(_) if required_argument_commands.contains(name) => {}
+                Err(error) => panic!("/{name} is listed but fails immediately: {error}"),
+                Ok(None) => panic!("/{name} is listed but is not parsed as a slash command"),
+            }
+        }
     }
 
     #[test]
@@ -9634,6 +10120,8 @@ mod tests {
         assert!(completions.contains(&"/resume session-old".to_string()));
         assert!(completions.contains(&"/mcp list".to_string()));
         assert!(completions.contains(&"/ultraplan ".to_string()));
+        assert!(!completions.contains(&"/doctor".to_string()));
+        assert!(!completions.contains(&"/run".to_string()));
     }
 
     #[test]
@@ -9750,6 +10238,11 @@ mod tests {
         assert!(banner.contains("/help"));
         assert!(banner.contains("tab"));
         assert!(banner.contains("shift+enter"));
+        assert!(!banner.contains("Model        "));
+        assert!(!banner.contains("Theme        "));
+        assert!(banner.contains("Permissions"));
+        assert!(banner.contains("danger-full-access"));
+        assert!(banner.contains("Workspace"));
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
@@ -9794,6 +10287,15 @@ mod tests {
     }
 
     #[test]
+    fn context_pressure_suggests_compact_before_the_session_limit() {
+        assert!(format_compact_suggestion("gpt-4.1", 79_999).is_none());
+        let suggestion = format_compact_suggestion("gpt-4.1", 80_000)
+            .expect("80 percent of the working context should suggest compaction");
+        assert!(suggestion.contains("/compact"));
+        assert!(suggestion.contains("same session"));
+    }
+
+    #[test]
     fn cost_report_uses_sectioned_layout() {
         let report = format_cost_report(runtime::TokenUsage {
             input_tokens: 20,
@@ -9835,9 +10337,9 @@ mod tests {
         let report = format_theme_report(TerminalTheme::Chrome);
         assert!(report.contains("Theme"));
         assert!(report.contains("Active design    chrome"));
-        assert!(report.contains("clawie1    ○ available red accent with emoji status markers"));
-        assert!(report.contains("chrome     ● current   black and white with emoji status markers"));
-        assert!(report.contains("classic    ○ available red accent without emoji status markers"));
+        assert!(report.contains("clawie1    ○ available orange accent without emoji status markers"));
+        assert!(report.contains("chrome     ● current   grey, silver and white"));
+        assert!(report.contains("classic    ○ available orange accent with emoji status markers"));
     }
 
     #[test]

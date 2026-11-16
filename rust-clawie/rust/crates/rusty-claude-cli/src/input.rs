@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{MoveToColumn, MoveUp};
 use crossterm::event::{
-    read, Event as CrosstermEvent, KeyCode as CrosstermKeyCode, KeyEventKind, KeyModifiers,
+    read, DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent,
+    KeyCode as CrosstermKeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::style::Print;
@@ -14,7 +15,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size, Clear, ClearT
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::{CmdKind, Highlighter};
-use rustyline::hint::Hinter;
+use rustyline::hint::{Hinter, HistoryHinter};
 use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{
@@ -22,6 +23,8 @@ use rustyline::{
     EventContext, EventHandler, Helper, KeyCode, KeyEvent, Modifiers,
 };
 use unicode_width::UnicodeWidthStr;
+use crate::render::{active_terminal_theme, TerminalTheme};
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
@@ -39,20 +42,36 @@ struct SlashMenuItem {
 }
 
 static SLASH_MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
+static QUEUED_PROMPT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CLOSE_TAB_REQUESTED: AtomicBool = AtomicBool::new(false);
+static MODEL_MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
+static THEME_MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
 static FOLLOW_UP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub fn prompt_prefix() -> &'static str {
     // Keep this free of ANSI: rustyline measures the active prompt for cursor x.
-    "📁 clawie › "
+    // A plain prompt keeps editing predictable across terminal sizes and panes.
+    "clawie › "
 }
 
 /// Renders a compact one-line status bar shown just above the input prompt.
 /// Displays the active model name and the interrupt shortcut.
 #[must_use]
 pub fn render_input_status_bar(model: &str) -> String {
-    format!(
-        "\x1b[2m╭\x1b[0m \x1b[2mmodel\x1b[0m \x1b[37m{model}\x1b[0m  \x1b[2m·  ctrl+c / esc interrupt  ·  tab menu\x1b[0m"
-    )
+    let provider = std::env::var("CLAW_PROVIDER")
+        .or_else(|_| std::env::var("CLAW_PROVIDER_PREFERENCE"))
+        .unwrap_or_else(|_| "auto".to_string());
+    let theme = active_terminal_theme().as_str();
+    let width = size().map_or(80, |(columns, _)| usize::from(columns));
+    let summary = format!("╭ {provider} · {model} · {theme}");
+    let shortcuts = "  → accept · tab menu · esc · ctrl+c";
+    let available = width.saturating_sub(1);
+    let line = if available >= 40 {
+        format!("{}{}", truncate_to_width(&summary, available.saturating_sub(visible_width(shortcuts))), shortcuts)
+    } else {
+        truncate_to_width(&summary, available)
+    };
+    format!("\x1b[2m{line}\x1b[0m")
 }
 
 pub fn render_prompt_banner() -> String {
@@ -133,15 +152,39 @@ impl Hinter for SlashCommandHelper {
     type Hint = String;
 
     fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<Self::Hint> {
-        if pos == line.len() && line.trim().eq_ignore_ascii_case("plan") {
-            return Some("\nCreate a plan?".to_string());
+        if pos != line.len() || line.len() < 3 || line.starts_with('/') || line.contains('\n') {
+            return None;
         }
-
-        None
+        if let Some(hint) = HistoryHinter::new().hint(line, pos, _ctx) {
+            if !hint.contains(['\n', '\r']) { return Some(hint); }
+        }
+        const PROMPTS: &[&str] = &[
+            "Create a website for ",
+            "Create a plan to ",
+            "Build a new feature that ",
+            "Make the interface easier to use by ",
+            "Make the design more ",
+            "Fix the issue where ",
+            "Improve the performance of ",
+            "Review the code for ",
+            "Explain how this project ",
+            "Add tests for ",
+            "Refactor the code to ",
+        ];
+        let prefix = line.to_lowercase();
+        PROMPTS.iter().find_map(|candidate| {
+            let lower = candidate.to_lowercase();
+            if lower.starts_with(&prefix) && candidate.len() > line.len() {
+                candidate.get(line.len()..).map(str::to_string)
+            } else { None }
+        })
     }
 }
 
 impl Highlighter for SlashCommandHelper {
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Cow::Owned(format!("\x1b[2m{hint}\x1b[0m"))
+    }
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
         self.set_current_line(line);
         Cow::Borrowed(line)
@@ -212,9 +255,42 @@ impl ConditionalEventHandler for FollowUpEventHandler {
     }
 }
 
+struct QueuedPromptEventHandler;
+impl ConditionalEventHandler for QueuedPromptEventHandler {
+    fn handle(&self, _evt: &Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
+        QUEUED_PROMPT_REQUESTED.store(true, Ordering::Relaxed);
+        Some(Cmd::Interrupt)
+    }
+}
+
+struct CloseTabEventHandler;
+impl ConditionalEventHandler for CloseTabEventHandler {
+    fn handle(&self, _evt: &Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
+        CLOSE_TAB_REQUESTED.store(true, Ordering::Relaxed);
+        Some(Cmd::Interrupt)
+    }
+}
+
+struct ModelMenuEventHandler;
+impl ConditionalEventHandler for ModelMenuEventHandler {
+    fn handle(&self, _evt: &Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
+        MODEL_MENU_REQUESTED.store(true, Ordering::Relaxed);
+        Some(Cmd::Interrupt)
+    }
+}
+
+struct ThemeMenuEventHandler;
+impl ConditionalEventHandler for ThemeMenuEventHandler {
+    fn handle(&self, _evt: &Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
+        THEME_MENU_REQUESTED.store(true, Ordering::Relaxed);
+        Some(Cmd::Interrupt)
+    }
+}
+
 pub struct LineEditor {
     prompt: String,
     model: String,
+    pending_draft: String,
     editor: Editor<SlashCommandHelper, DefaultHistory>,
 }
 
@@ -243,9 +319,14 @@ impl LineEditor {
             EventHandler::Conditional(Box::new(SlashTabMenuEventHandler)),
         );
 
+        editor.bind_sequence(KeyEvent(KeyCode::F(5), Modifiers::NONE), EventHandler::Conditional(Box::new(ModelMenuEventHandler)));
+        editor.bind_sequence(KeyEvent(KeyCode::F(4), Modifiers::NONE), EventHandler::Conditional(Box::new(QueuedPromptEventHandler)));
+        editor.bind_sequence(KeyEvent(KeyCode::F(3), Modifiers::NONE), EventHandler::Conditional(Box::new(CloseTabEventHandler)));
+        editor.bind_sequence(KeyEvent(KeyCode::F(2), Modifiers::NONE), EventHandler::Conditional(Box::new(ThemeMenuEventHandler)));
         Self {
             prompt: prompt.into(),
             model: String::new(),
+            pending_draft: String::new(),
             editor,
         }
     }
@@ -274,21 +355,32 @@ impl LineEditor {
             return self.read_line_fallback();
         }
 
-        let mut initial_text = String::new();
+        let mut initial_text = std::mem::take(&mut self.pending_draft);
         loop {
             // Two-line composer: quiet status rail, then the branded input cursor.
-            let full_prompt = if self.model.is_empty() {
-                self.prompt.clone()
+            let prompt = if self.prompt == "clawie › " {
+                prompt_prefix().to_string()
             } else {
-                format!(
-                    "{}\n{}",
-                    render_input_status_bar(&self.model),
-                    self.prompt.trim_end()
-                )
+                self.prompt.clone()
             };
+            let full_prompt = prompt.clone();
 
+            // Rustyline renders multiline prompts relative to the current
+            // cursor column. Reset only the active row so the frame starts at
+            // column zero without inserting a blank line before every prompt.
+            let mut stdout = io::stdout();
+            write!(stdout, "\r\x1b[2K")?;
+            stdout.flush()?;
+            if !self.model.is_empty() {
+                writeln!(stdout, "{}", render_input_status_bar(&self.model))?;
+                stdout.flush()?;
+            }
             SLASH_MENU_REQUESTED.store(false, Ordering::Relaxed);
             FOLLOW_UP_REQUESTED.store(false, Ordering::Relaxed);
+            THEME_MENU_REQUESTED.store(false, Ordering::Relaxed);
+            MODEL_MENU_REQUESTED.store(false, Ordering::Relaxed);
+            CLOSE_TAB_REQUESTED.store(false, Ordering::Relaxed);
+            QUEUED_PROMPT_REQUESTED.store(false, Ordering::Relaxed);
             if let Some(helper) = self.editor.helper_mut() {
                 helper.reset_current_line();
             }
@@ -308,17 +400,48 @@ impl LineEditor {
                     return Ok(ReadOutcome::Submit(line));
                 }
                 Err(ReadlineError::Interrupted) => {
+                    if QUEUED_PROMPT_REQUESTED.swap(false, Ordering::Relaxed) {
+                        let draft = self.current_line();
+                        if let Some(path) = std::env::var_os("CLAWIE_TUI_QUEUE") {
+                            if let Ok(prompt) = std::fs::read_to_string(&path) {
+                                if !prompt.trim().is_empty() && std::fs::remove_file(&path).is_ok() {
+                                    self.pending_draft = draft;
+                                    return Ok(ReadOutcome::FollowUp(prompt));
+                                }
+                            }
+                        }
+                        initial_text = draft;
+                        continue;
+                    }
+                    if CLOSE_TAB_REQUESTED.swap(false, Ordering::Relaxed) {
+                        let draft = self.current_line();
+                        if draft.is_empty() { return Ok(ReadOutcome::Exit); }
+                        println!("Clear the draft before closing this tab.");
+                        initial_text = draft;
+                        continue;
+                    }
+                    if MODEL_MENU_REQUESTED.swap(false, Ordering::Relaxed) {
+                        let draft = self.current_line();
+                        match self.open_model_picker("/model")? {
+                            ReadOutcome::Submit(selection) => { self.pending_draft = draft; return Ok(ReadOutcome::Submit(selection)); }
+                            _ => { initial_text = draft; continue; }
+                        }
+                    }
+                    if THEME_MENU_REQUESTED.swap(false, Ordering::Relaxed) {
+                        let draft = self.current_line();
+                        match self.open_theme_picker("/theme")? {
+                            ReadOutcome::Submit(selection) => { self.pending_draft = draft; return Ok(ReadOutcome::Submit(selection)); }
+                            _ => { initial_text = draft; continue; }
+                        }
+                    }
                     if SLASH_MENU_REQUESTED.swap(false, Ordering::Relaxed) {
                         match self.open_slash_command_picker()? {
                             ReadOutcome::Submit(selection) => {
-                                if selection.starts_with("/model")
-                                    || selection.starts_with("/theme")
-                                {
-                                    return Ok(ReadOutcome::Submit(selection));
-                                } else {
-                                    initial_text = format!("{selection} ");
+                                if slash_selection_requires_argument(&selection) {
+                                    initial_text = format!("{} ", selection.trim_end());
                                     continue;
                                 }
+                                return Ok(ReadOutcome::Submit(selection));
                             }
                             other => return Ok(other),
                         }
@@ -385,6 +508,12 @@ impl LineEditor {
         if prefix.starts_with("/theme") {
             return self.open_theme_picker(&prefix);
         }
+        if prefix.trim() == "/providers" {
+            return self.open_provider_picker("/providers");
+        }
+        if prefix.trim() == "/mcp" {
+            return self.open_mcp_picker();
+        }
 
         let items = commands
             .into_iter()
@@ -404,8 +533,29 @@ impl LineEditor {
         if selection == "/theme" {
             return self.open_theme_picker("/theme");
         }
+        if selection == "/providers" {
+            return self.open_provider_picker("/providers");
+        }
+        if selection == "/mcp" {
+            return self.open_mcp_picker();
+        }
 
         Ok(ReadOutcome::Submit(selection))
+    }
+
+    fn open_mcp_picker(&self) -> io::Result<ReadOutcome> {
+        let items = [
+            ("List configured servers", "/mcp list", "See existing MCP settings"),
+            ("Connect Filesystem", "/mcp connect filesystem", "Read/write this workspace; requires Node.js 24+ and npx"),
+            ("Connect Memory", "/mcp connect memory", "Local knowledge graph; requires Node.js 24+ and npx"),
+            ("MCP help", "/mcp help", "Commands and setup information"),
+        ].into_iter().map(|(label, value, description)| SlashMenuItem {
+            label: label.to_string(), value: value.to_string(), description: Some(description.to_string()),
+        }).collect();
+        Ok(match self.pick_slash_menu(items)? {
+            Some(selection) => ReadOutcome::Submit(selection),
+            None => ReadOutcome::Cancel,
+        })
     }
 
     fn open_model_picker(&self, prefix: &str) -> io::Result<ReadOutcome> {
@@ -424,10 +574,21 @@ impl LineEditor {
         Ok(ReadOutcome::Submit(selection))
     }
 
+    fn open_provider_picker(&self, prefix: &str) -> io::Result<ReadOutcome> {
+        let Some(selection) = self.pick_slash_menu(self.provider_menu_items(prefix))? else {
+            return Ok(ReadOutcome::Cancel);
+        };
+        Ok(ReadOutcome::Submit(selection))
+    }
+
     fn pick_slash_menu(&self, items: Vec<SlashMenuItem>) -> io::Result<Option<String>> {
         let mut stdout = io::stdout();
         writeln!(stdout)?;
         enable_raw_mode()?;
+        if let Err(error) = execute!(stdout, EnableMouseCapture) {
+            let _ = disable_raw_mode();
+            return Err(error);
+        }
 
         let picker = (|| -> io::Result<ReadOutcome> {
             let mut selected = 0usize;
@@ -473,8 +634,32 @@ impl LineEditor {
                 };
                 surface.draw(&mut stdout, menu.render(terminal_width))?;
 
+                let frame_top = crossterm::cursor::position()?.1
+                    .saturating_sub(surface.previous_lines.len() as u16);
                 let event = read()?;
                 match event {
+                    CrosstermEvent::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let first_row = frame_top.saturating_add(4);
+                            let frame_width = surface.previous_lines.first()
+                                .map_or(0, |line| visible_width(line));
+                            if mouse.row >= first_row && (mouse.column as usize) < frame_width {
+                                let row = (mouse.row - first_row) as usize;
+                                let index = offset + row;
+                                if row < window_size && index < filtered_indices.len() {
+                                    surface.clear(&mut stdout)?;
+                                    return Ok(ReadOutcome::Submit(
+                                        items[filtered_indices[index]].value.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                        MouseEventKind::ScrollDown => {
+                            selected = (selected + 1).min(filtered_indices.len().saturating_sub(1));
+                        }
+                        _ => {}
+                    },
                     CrosstermEvent::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                         CrosstermKeyCode::Up => {
                             if filtered_indices.is_empty() {
@@ -544,7 +729,10 @@ impl LineEditor {
             }
         })();
 
-        disable_raw_mode()?;
+        let mouse_cleanup = execute!(stdout, DisableMouseCapture);
+        let raw_cleanup = disable_raw_mode();
+        mouse_cleanup?;
+        raw_cleanup?;
         match picker? {
             ReadOutcome::Submit(value) | ReadOutcome::FollowUp(value) => Ok(Some(value)),
             ReadOutcome::Cancel | ReadOutcome::Exit => Ok(None),
@@ -633,6 +821,28 @@ impl LineEditor {
                 })
             })
             .collect()
+    }
+
+    fn provider_menu_items(&self, prefix: &str) -> Vec<SlashMenuItem> {
+        [
+            ("openai", "OpenAI API key"),
+            ("anthropic", "Anthropic API key"),
+            ("openrouter", "OpenRouter API key"),
+            ("nous", "Nous Research API key"),
+            ("google", "Google Gemini API key"),
+            ("xai", "xAI API key"),
+            ("deepseek", "DeepSeek API key"),
+            ("moonshot", "Moonshot/Kimi API key"),
+            ("mistral", "Mistral API key"),
+        ]
+        .into_iter()
+        .filter(|(name, _)| prefix.trim() == "/providers" || format!("/providers {name}").starts_with(prefix))
+        .map(|(name, description)| SlashMenuItem {
+            label: name.to_string(),
+            value: format!("/providers {name}"),
+            description: Some(description.to_string()),
+        })
+        .collect()
     }
 }
 
@@ -747,7 +957,7 @@ impl TerminalComponent for MenuFrame<'_> {
         } else {
             format!("search  {}", self.query)
         };
-        let footer = "↑↓ move · enter select · esc cancel";
+        let footer = "click or ↑↓ + enter · scroll · esc cancel";
         let mut body = vec![
             self.kind.title().to_string(),
             dim(self.kind.subtitle()),
@@ -871,11 +1081,15 @@ fn strip_ansi(value: &str) -> String {
 }
 
 fn red(value: &str) -> String {
-    format!("\x1b[31m{value}\x1b[0m")
+    format!("\x1b[1;38;5;255m{value}\x1b[0m")
 }
 
 fn green(value: &str) -> String {
-    format!("\x1b[32m{value}\x1b[0m")
+    if active_terminal_theme() == TerminalTheme::Chrome {
+        format!("\x1b[1;38;5;255m{value}\x1b[0m")
+    } else {
+        format!("\x1b[32m{value}\x1b[0m")
+    }
 }
 
 fn dim(value: &str) -> String {
@@ -916,15 +1130,20 @@ fn format_theme_picker_label(theme: &str) -> String {
         "clawie1" | "emoji" => "clawie1".to_string(),
         "chrome" => "chrome".to_string(),
         "classic" => "classic".to_string(),
+        "clawie-red" | "clawie red" => "clawie-red".to_string(),
         other => other.to_string(),
     }
 }
 
 fn theme_picker_description(theme: &str) -> Option<String> {
     match theme {
-        "clawie1" | "emoji" => Some("red accent + emoji status markers".to_string()),
-        "chrome" => Some("black/white + emoji status markers".to_string()),
-        "classic" => Some("red accent without emoji status markers".to_string()),
+        "clawie1" | "emoji" => Some("orange accent without emoji status markers".to_string()),
+        "chrome" => Some("grey, silver and white".to_string()),
+        "classic" => Some("orange accent + emoji status markers".to_string()),
+        "clawie-red" | "clawie red" => Some("red accent + emoji status markers".to_string()),
+        "ocean" => Some("cool blue accents and a blue shrimp".to_string()),
+        "mint" => Some("soft green accents and a mint shrimp".to_string()),
+        "lavender" => Some("violet accents and a lavender shrimp".to_string()),
         _ => None,
     }
 }
@@ -940,6 +1159,25 @@ fn slash_command_prefix(line: &str, pos: usize) -> Option<&str> {
     }
 
     Some(prefix)
+}
+
+fn slash_selection_requires_argument(selection: &str) -> bool {
+    let command = selection
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    matches!(
+        command,
+        "/teleport"
+            | "/resume"
+            | "/steer"
+            | "/follow-up"
+            | "/followup"
+            | "/btw"
+            | "/artifact-create"
+            | "/artifact-view"
+    ) && selection.trim().split_whitespace().count() == 1
 }
 
 fn normalize_completions(completions: Vec<String>) -> Vec<String> {
@@ -993,7 +1231,8 @@ mod tests {
     use super::{
         filter_slash_menu_indices, format_model_picker_label, format_theme_picker_label,
         prompt_prefix, render_input_status_bar, render_prompt_banner, slash_command_prefix,
-        theme_picker_description, LineEditor, SlashCommandHelper, SlashMenuItem,
+        slash_selection_requires_argument, theme_picker_description, LineEditor,
+        SlashCommandHelper, SlashMenuItem,
     };
     use rustyline::completion::Completer;
     use rustyline::highlight::Highlighter;
@@ -1011,6 +1250,30 @@ mod tests {
         );
         assert_eq!(slash_command_prefix("hello", 5), None);
         assert_eq!(slash_command_prefix("/help", 2), None);
+    }
+
+    #[test]
+    fn slash_picker_only_waits_for_commands_that_need_an_argument() {
+        for command in [
+            "/teleport",
+            "/resume",
+            "/steer",
+            "/follow-up",
+            "/btw",
+            "/artifact-create",
+            "/artifact-view",
+        ] {
+            assert!(
+                slash_selection_requires_argument(command),
+                "{command} should return to the composer"
+            );
+        }
+        for command in ["/help", "/status", "/compact", "/model gpt-4.1"] {
+            assert!(
+                !slash_selection_requires_argument(command),
+                "{command} should run immediately"
+            );
+        }
     }
 
     #[test]
@@ -1061,17 +1324,18 @@ mod tests {
     }
 
     #[test]
-    fn hints_create_plan_for_plain_plan_input() {
+    fn hints_offer_prompt_completions_without_changing_commands() {
         let helper = SlashCommandHelper::new(Vec::new());
         let history = DefaultHistory::new();
         let ctx = Context::new(&history);
 
         assert_eq!(
-            helper.hint("plan", 4, &ctx),
-            Some("\nCreate a plan?".to_string())
+            helper.hint("Create a w", 10, &ctx),
+            Some("ebsite for ".to_string())
         );
         assert_eq!(helper.hint("/plan", 5, &ctx), None);
         assert_eq!(helper.hint("planning", 8, &ctx), None);
+        assert_eq!(helper.hint("Create a w", 4, &ctx), None);
     }
 
     #[test]
@@ -1208,7 +1472,7 @@ mod tests {
         assert_eq!(format_theme_picker_label("classic"), "classic");
         assert_eq!(
             theme_picker_description("classic").as_deref(),
-            Some("red accent without emoji status markers")
+            Some("orange accent + emoji status markers")
         );
     }
 
@@ -1238,7 +1502,7 @@ mod tests {
     #[test]
     fn prompt_prefix_keeps_clawie_branding() {
         assert!(prompt_prefix().contains("claw"));
-        assert!(prompt_prefix().contains("📁"));
+        assert!(prompt_prefix().contains("›"));
     }
 
     #[test]

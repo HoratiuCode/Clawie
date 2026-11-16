@@ -2,12 +2,113 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$repo_root"
+workspace_root="${CLAWIE_WORKSPACE:-${HOME:-$repo_root}}"
+
+use_existing_binary=0
+
+check_for_clawie_update() {
+	[[ "${CLAWIE_SKIP_UPDATE_CHECK:-}" == "1" ]] && return 0
+	[[ -t 0 && -t 1 ]] || return 0
+	command -v git >/dev/null 2>&1 || return 0
+	git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+
+	local remote="${CLAWIE_UPDATE_REMOTE:-origin}"
+	local remote_url
+	remote_url="$(git -C "$repo_root" remote get-url "$remote" 2>/dev/null || true)"
+	[[ "$remote_url" == *github.com* ]] || return 0
+
+	printf '  \033[2mChecking GitHub for a Clawie update…\033[0m\r'
+	if ! GIT_TERMINAL_PROMPT=0 git -C "$repo_root" fetch --quiet --no-tags "$remote"; then
+		printf '\033[2K\r  \033[2mUpdate check unavailable · starting the current version.\033[0m\n'
+		return 0
+	fi
+	printf '\033[2K\r'
+
+	local branch upstream
+	branch="$(git -C "$repo_root" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+	upstream="$(git -C "$repo_root" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+	if [[ -z "$upstream" && -n "$branch" ]] \
+		&& git -C "$repo_root" show-ref --verify --quiet "refs/remotes/$remote/$branch"; then
+		upstream="$remote/$branch"
+	fi
+	[[ -n "$upstream" ]] || return 0
+
+	local update_count
+	update_count="$(git -C "$repo_root" rev-list --count "HEAD..$upstream" 2>/dev/null || printf '0')"
+	[[ "$update_count" =~ ^[0-9]+$ ]] || return 0
+	(( update_count > 0 )) || return 0
+
+	if ! git -C "$repo_root" merge-base --is-ancestor HEAD "$upstream"; then
+		printf '  \033[38;5;208m{;;}\033[0m Clawie update found, but this branch has diverged from %s.\n' "$upstream"
+		printf '       Update manually so your local commits remain safe.\n'
+		return 0
+	fi
+
+	local commit_word="commits"
+	[[ "$update_count" == "1" ]] && commit_word="commit"
+	printf '\n  \033[38;5;208m{;;}\033[0m \033[1mClawie update available\033[0m\n'
+	printf '       %s new %s from %s\n' "$update_count" "$commit_word" "$upstream"
+	git -C "$repo_root" log --format='       %h  %s' --max-count=3 "HEAD..$upstream"
+
+	local response
+	printf '  Apply this update before Clawie opens?  \033[1;38;5;208m[y] YES\033[0m    \033[2m[N] NOT NOW\033[0m  › '
+	IFS= read -r response || response=""
+	case "$response" in
+		y|Y|yes|YES|Yes)
+			# Never build on top of the installed checkout: a failed build must
+			# leave both the current executable and local work intact.
+			if [[ -n "$(git -C "$repo_root" status --porcelain 2>/dev/null)" ]]; then
+				printf '  Local changes detected. Commit or stash them before updating.\n'
+				use_existing_binary=1
+				return 0
+			fi
+			local update_commit update_dir prepared_bin
+			update_commit="$(git -C "$repo_root" rev-parse "$upstream^{commit}")"
+			update_dir="$(mktemp -d "${TMPDIR:-/tmp}/clawie-update.XXXXXXXX")" || {
+				use_existing_binary=1; return 0;
+			}
+			printf '  Building the update before installing it…\n'
+			if git -C "$repo_root" worktree add --quiet --detach "$update_dir/source" "$update_commit" &&
+				cargo build --manifest-path "$update_dir/source/rust-clawie/rust/Cargo.toml" \
+					--target-dir "$update_dir/target" -p rusty-claude-cli --bin claw ${cargo_profile_args[@]+"${cargo_profile_args[@]}"}; then
+				prepared_bin="$update_dir/target/$profile/claw"
+				mkdir -p "$(dirname "$bin")"
+				# Stage on the same filesystem so the final rename is atomic.
+				local staged_bin
+				staged_bin="$(mktemp "$(dirname "$bin")/.claw-update.XXXXXXXX")"
+				if cp "$prepared_bin" "$staged_bin" && chmod +x "$staged_bin" &&
+					git -C "$repo_root" merge --ff-only "$update_commit" && mv -f "$staged_bin" "$bin"; then
+					printf '  \033[32m✓ Clawie updated and built.\033[0m\n\n'
+				else
+					rm -f "$staged_bin"
+					printf '  Update installation failed; starting the existing executable.\n'
+				fi
+			else
+				printf '  Update build failed; starting the existing executable.\n'
+			fi
+			git -C "$repo_root" worktree remove --force "$update_dir/source" >/dev/null 2>&1 || true
+			rm -rf "$update_dir"
+			use_existing_binary=1
+			;;
+		*)
+			printf '  \033[2mUpdate skipped · starting the current version.\033[0m\n\n'
+			use_existing_binary=1
+			;;
+	esac
+}
+
+if [[ ! -d "$workspace_root" ]]; then
+	echo "error: Clawie workspace does not exist: $workspace_root" >&2
+	exit 1
+fi
+
+workspace_root="$(cd "$workspace_root" && pwd)"
+cd "$workspace_root"
 
 if [[ "${1:-}" == "--ide" ]]; then
 	shift
 	export VSCODE_SKIP_NODE_VERSION_CHECK=1
-	# Open the Clawie IDE with the workspace root — the integrated terminal
+	# Open the Clawie IDE source workspace — the integrated terminal
 	# will auto-launch the Clawie agent REPL (configured in .vscode/settings.json)
 	exec "$repo_root/clawie_ide/scripts/code.sh" "$repo_root" --open-devtools "$@"
 fi
@@ -22,7 +123,10 @@ else
 	cargo_profile_args=()
 fi
 
+check_for_clawie_update
+
 needs_build() {
+	[[ "$use_existing_binary" == "1" && -x "$bin" ]] && return 1
 	[[ "${CLAWIE_FORCE_BUILD:-}" == "1" ]] && return 0
 	[[ -x "$bin" ]] || return 0
 	[[ "${CLAWIE_SKIP_BUILD:-}" == "1" ]] && return 1
@@ -39,7 +143,7 @@ needs_build() {
 }
 
 if needs_build; then
-	if ! cargo build --manifest-path "$manifest" -p rusty-claude-cli --bin claw "${cargo_profile_args[@]}"; then
+	if ! cargo build --manifest-path "$manifest" -p rusty-claude-cli --bin claw ${cargo_profile_args[@]+"${cargo_profile_args[@]}"}; then
 		echo "error: failed to build claw" >&2
 		exit 1
 	fi

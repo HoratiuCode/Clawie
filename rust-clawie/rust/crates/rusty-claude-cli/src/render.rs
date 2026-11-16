@@ -143,12 +143,16 @@ pub fn format_turn_separator_line() -> String {
 /// Little phantom-square shades (ghost density blocks) for decorative separators.
 const PHANTOM_SHADES: &[char] = &['░', '▒', '▓', '█', '▓', '▒'];
 
-/// Theme-aware accent for phantom squares: red by default, grey in chrome mode.
+/// Theme-aware accent for phantom squares: mascot orange by default, grey in chrome mode.
 #[must_use]
 fn phantom_accent_ansi() -> &'static str {
     match active_terminal_theme() {
         TerminalTheme::Chrome => "\x1b[90m",
-        _ => "\x1b[31m",
+        TerminalTheme::ClawieRed => "\x1b[31m",
+        TerminalTheme::Ocean => "\x1b[38;5;75m",
+        TerminalTheme::Mint => "\x1b[38;5;114m",
+        TerminalTheme::Lavender => "\x1b[38;5;141m",
+        _ => "\x1b[38;5;208m",
     }
 }
 
@@ -170,7 +174,10 @@ pub fn phantom_square_separator_frame(cell_count: usize, frame: usize) -> String
 /// Settled (resting) little phantom-square line — mostly faint blocks, sparse mid tones.
 #[must_use]
 pub fn phantom_square_separator() -> String {
-    let cells = 22;
+    phantom_square_separator_with_cells(22)
+}
+
+fn phantom_square_separator_with_cells(cells: usize) -> String {
     let mut body = String::with_capacity(cells * 4);
     for i in 0..cells {
         if i > 0 {
@@ -207,7 +214,7 @@ pub fn animate_phantom_square_separator(
         out.flush()?;
         std::thread::sleep(delay);
     }
-    let settled = phantom_square_separator();
+    let settled = phantom_square_separator_with_cells(cells);
     write!(out, "\r\x1b[2K{settled}")?;
     out.write_all(b"\r\n")?;
     out.flush()?;
@@ -219,6 +226,10 @@ pub enum TerminalTheme {
     Emoji = 0,
     Chrome = 1,
     Classic = 2,
+    ClawieRed = 3,
+    Ocean = 4,
+    Mint = 5,
+    Lavender = 6,
 }
 
 impl TerminalTheme {
@@ -228,6 +239,10 @@ impl TerminalTheme {
             "clawie1" | "emoji" | "default" => Some(Self::Emoji),
             "chrome" | "black-white" | "black-and-white" | "bw" => Some(Self::Chrome),
             "classic" | "red" => Some(Self::Classic),
+            "clawie-red" | "clawie red" | "red-clawie" => Some(Self::ClawieRed),
+            "ocean" | "blue" => Some(Self::Ocean),
+            "mint" | "green" => Some(Self::Mint),
+            "lavender" | "purple" => Some(Self::Lavender),
             _ => None,
         }
     }
@@ -238,28 +253,40 @@ impl TerminalTheme {
             Self::Emoji => "clawie1",
             Self::Chrome => "chrome",
             Self::Classic => "classic",
+            Self::ClawieRed => "clawie-red",
+            Self::Ocean => "ocean",
+            Self::Mint => "mint",
+            Self::Lavender => "lavender",
         }
     }
 
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            Self::Emoji => "red accent with emoji status markers",
-            Self::Chrome => "black and white with emoji status markers",
-            Self::Classic => "red accent without emoji status markers",
+            Self::Emoji => "orange accent without emoji status markers",
+            Self::Chrome => "grey, silver and white",
+            Self::Classic => "orange accent with emoji status markers",
+            Self::ClawieRed => "red accent with emoji status markers",
+            Self::Ocean => "cool blue accents and a blue shrimp",
+            Self::Mint => "soft green accents and a mint shrimp",
+            Self::Lavender => "violet accents and a lavender shrimp",
         }
     }
 
     #[must_use]
     pub fn emojis_enabled(self) -> bool {
-        matches!(self, Self::Emoji | Self::Chrome)
+        matches!(self, Self::Classic | Self::ClawieRed)
     }
 
     #[must_use]
     pub fn banner_color(self) -> Color {
         match self {
-            Self::Emoji | Self::Classic => Color::Red,
+            Self::Emoji | Self::Classic => Color::Rgb { r: 255, g: 107, b: 0 },
+            Self::ClawieRed => Color::Red,
             Self::Chrome => Color::Grey,
+            Self::Ocean => Color::Rgb { r: 92, g: 175, b: 230 },
+            Self::Mint => Color::Rgb { r: 112, g: 195, b: 157 },
+            Self::Lavender => Color::Rgb { r: 173, g: 150, b: 226 },
         }
     }
 
@@ -267,6 +294,10 @@ impl TerminalTheme {
         match value {
             1 => Self::Chrome,
             2 => Self::Classic,
+            3 => Self::ClawieRed,
+            4 => Self::Ocean,
+            5 => Self::Mint,
+            6 => Self::Lavender,
             _ => Self::Emoji,
         }
     }
@@ -307,6 +338,20 @@ impl ColorTheme {
     pub fn for_terminal_theme(theme: TerminalTheme) -> Self {
         match theme {
             TerminalTheme::Emoji | TerminalTheme::Classic => Self {
+                heading: Color::White,
+                emphasis: Color::Magenta,
+                strong: Color::Yellow,
+                inline_code: Color::Green,
+                link: Color::Blue,
+                quote: Color::DarkGrey,
+                table_border: Color::DarkGrey,
+                code_block_border: Color::DarkGrey,
+                // Soft red pulse on the active frame reads smoother than pure white.
+                spinner_active: Color::Rgb { r: 180, g: 72, b: 0 },
+                spinner_done: Color::Green,
+                spinner_failed: Color::Red,
+            },
+            TerminalTheme::ClawieRed => Self {
                 heading: Color::Red,
                 emphasis: Color::Magenta,
                 strong: Color::Yellow,
@@ -315,7 +360,6 @@ impl ColorTheme {
                 quote: Color::DarkGrey,
                 table_border: Color::DarkRed,
                 code_block_border: Color::DarkGrey,
-                // Soft red pulse on the active frame reads smoother than pure white.
                 spinner_active: Color::DarkRed,
                 spinner_done: Color::Green,
                 spinner_failed: Color::Red,
@@ -332,6 +376,19 @@ impl ColorTheme {
                 spinner_active: Color::Grey,
                 spinner_done: Color::White,
                 spinner_failed: Color::Grey,
+            },
+            TerminalTheme::Ocean | TerminalTheme::Mint | TerminalTheme::Lavender => Self {
+                heading: Color::White,
+                emphasis: theme.banner_color(),
+                strong: Color::White,
+                inline_code: Color::Grey,
+                link: theme.banner_color(),
+                quote: Color::DarkGrey,
+                table_border: Color::DarkGrey,
+                code_block_border: Color::DarkGrey,
+                spinner_active: theme.banner_color(),
+                spinner_done: Color::Green,
+                spinner_failed: Color::Red,
             },
         }
     }
@@ -353,8 +410,16 @@ impl Default for Spinner {
 }
 
 impl Spinner {
-    /// Braille spinner frames — reads as continuous motion in the terminal.
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    /// Expressive text-built Clawie faces for each working state.
+    const FRAMES: [&str; 7] = [
+        "◜ (｡•́︿•̀｡)",
+        "◠ (⊙_⊙)",
+        "⌁ (•̀ᴗ•́)و",
+        "✦ (ง'̀-'́)ง",
+        "◡̈ (¬‿¬)",
+        "☼ (•̀ᴗ•́)و",
+        "✧٩(ˊᗜˋ*)و✧",
+    ];
     const TRAILING_DOTS: [&str; 4] = [".  ", ".. ", "...", "   "];
 
     #[must_use]
@@ -382,16 +447,21 @@ impl Spinner {
         if !self.should_paint() {
             return Ok(());
         }
-        let frame = Self::FRAMES[self.frame_index % Self::FRAMES.len()];
+        // Hold each pose for three ticks so the text creature feels animated,
+        // not like rapidly flickering punctuation.
+        let frame = Self::FRAMES[(self.frame_index / 3) % Self::FRAMES.len()];
         let animated_label = if let Some(prefix) = label.strip_suffix("...") {
             let dots = Self::TRAILING_DOTS[self.frame_index % Self::TRAILING_DOTS.len()];
             format!("{prefix}{dots}")
         } else {
             label.to_string()
         };
-        let elapsed_seconds = self.started_at.elapsed().as_secs();
-        let display_label = if elapsed_seconds > 0 {
-            format!("{animated_label}  \x1b[2m{elapsed_seconds}s\x1b[0m")
+        let elapsed = self.started_at.elapsed();
+        let display_label = if elapsed >= Duration::from_secs(1) {
+            format!(
+                "{animated_label}  \x1b[2m{:.1}s\x1b[0m",
+                elapsed.as_secs_f64()
+            )
         } else {
             animated_label
         };
@@ -679,7 +749,11 @@ impl TerminalRenderer {
     pub fn reply_header_line(&self) -> String {
         let accent = match self.terminal_theme {
             TerminalTheme::Chrome => "\x1b[37m",
-            _ => "\x1b[31m",
+            TerminalTheme::ClawieRed => "\x1b[31m",
+            TerminalTheme::Ocean => "\x1b[38;5;75m",
+            TerminalTheme::Mint => "\x1b[38;5;114m",
+            TerminalTheme::Lavender => "\x1b[38;5;141m",
+            _ => "\x1b[38;5;208m",
         };
         // ▢ = hollow “phantom” square; stays tiny next to the brand text.
         format!("{accent}▢\x1b[0m \x1b[1mclawie\x1b[0m")
@@ -1071,7 +1145,10 @@ impl TerminalRenderer {
         );
 
         for line in diff.lines() {
-            if line.starts_with('+') {
+            if self.terminal_theme == TerminalTheme::Chrome {
+                let shade = if line.starts_with('+') { 255 } else if line.starts_with('-') { 245 } else { 250 };
+                let _ = writeln!(&mut rendered, "{}\x1b[38;5;{shade}m{}\x1b[0m", "│ ".bold().with(border_color), line.trim_end());
+            } else if line.starts_with('+') {
                 let _ = writeln!(
                     &mut rendered,
                     "{}\x1b[38;5;70m{}\x1b[0m",
@@ -1200,6 +1277,9 @@ impl TerminalRenderer {
 
     #[must_use]
     pub fn highlight_code(&self, code: &str, language: &str) -> String {
+        if self.terminal_theme == TerminalTheme::Chrome {
+            return code.to_string();
+        }
         let syntax = self
             .syntax_set
             .find_syntax_by_token(language)
@@ -1836,17 +1916,26 @@ mod tests {
         // Bypass delay by aging the spinner.
         spinner.started_at = Instant::now() - Duration::from_millis(400);
         let mut out = Vec::new();
-        spinner
-            .tick("Working", terminal_renderer.color_theme(), &mut out)
-            .expect("tick succeeds");
-        spinner
-            .tick("Working", terminal_renderer.color_theme(), &mut out)
-            .expect("tick succeeds");
+        for _ in 0..(Spinner::FRAMES.len() * 3) {
+            spinner
+                .tick("Working", terminal_renderer.color_theme(), &mut out)
+                .expect("tick succeeds");
+        }
 
         let output = String::from_utf8_lossy(&out);
         assert!(
             output.contains("Working"),
             "expected spinner output, got {output:?}"
+        );
+        assert!(
+            output.contains("◜ (｡•́︿•̀｡)") && output.contains("◠ (⊙_⊙)"),
+            "expected the Clawie face to change pose, got {output:?}"
+        );
+        assert!(
+            output.contains("⌁ (•̀ᴗ•́)و")
+                && output.contains("✦ (ง'̀-'́)ง")
+                && output.contains("✧٩(ˊᗜˋ*)و✧"),
+            "expected the styled Clawie faces, got {output:?}"
         );
     }
 
@@ -1884,6 +1973,19 @@ mod tests {
         assert!(plain.contains("read"));
         assert!(plain.contains("src/main.rs"));
         assert!(plain.starts_with("  "));
+    }
+
+    #[test]
+    fn chrome_code_and_diffs_use_neutral_colors() {
+        let mut renderer = TerminalRenderer::new();
+        renderer.terminal_theme = TerminalTheme::Chrome;
+        renderer.color_theme = super::ColorTheme::for_terminal_theme(TerminalTheme::Chrome);
+        assert_eq!(renderer.highlight_code("let x = 1;\n", "rust"), "let x = 1;\n");
+        let diff = renderer.render_pretty_diff("+added\n-removed\n@@ chunk");
+        assert!(diff.contains("\x1b[38;5;255m+added"));
+        assert!(diff.contains("\x1b[38;5;245m-removed"));
+        assert!(!diff.contains("\x1b[38;5;70m"));
+        assert!(!diff.contains("\x1b[38;5;203m"));
     }
 
     #[test]

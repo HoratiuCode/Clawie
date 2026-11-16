@@ -1,17 +1,20 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use serde::Deserialize;
 use serde_json::json;
+use runtime::{CompactionConfig, ContentBlock, ConversationMessage, MessageRole, Session};
 
 const MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
 static SERVER_PORT: Mutex<Option<u16>> = Mutex::new(None);
+static WEB_CHAT_SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 struct SaveRequest {
@@ -35,12 +38,16 @@ struct DirectoryRequest {
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
     message: String,
+    session_id: Option<String>,
+    provider: Option<String>,
     model: Option<String>,
     openai_api_key: Option<String>,
     anthropic_api_key: Option<String>,
     gemini_api_key: Option<String>,
     xai_api_key: Option<String>,
     kimi_api_key: Option<String>,
+    openrouter_api_key: Option<String>,
+    nous_api_key: Option<String>,
     openai_base_url: Option<String>,
     gemini_base_url: Option<String>,
     xai_base_url: Option<String>,
@@ -50,12 +57,365 @@ struct ChatRequest {
     token_budget: Option<u32>,
 }
 
+fn web_chat_sessions() -> &'static Mutex<HashMap<String, Session>> {
+    WEB_CHAT_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn valid_web_session_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+fn web_session_id(requested: Option<&str>) -> String {
+    requested
+        .map(str::trim)
+        .filter(|value| valid_web_session_id(value))
+        .map(str::to_string)
+        .unwrap_or_else(|| Session::new().session_id)
+}
+
+fn web_session_prompt(session: &Session, next_message: &str) -> String {
+    if session.messages.is_empty() {
+        return next_message.to_string();
+    }
+    let mut prompt = String::from(
+        "Continue this same Clawie Web UI session. Earlier session messages follow:\n\n",
+    );
+    for message in &session.messages {
+        let role = match message.role {
+            MessageRole::System => "Session summary",
+            MessageRole::User => "User",
+            MessageRole::Assistant => "Clawie",
+            MessageRole::Tool => "Tool",
+        };
+        for block in &message.blocks {
+            if let ContentBlock::Text { text } = block {
+                prompt.push_str(role);
+                prompt.push_str(": ");
+                prompt.push_str(text);
+                prompt.push_str("\n\n");
+            }
+        }
+    }
+    prompt.push_str("User: ");
+    prompt.push_str(next_message);
+    prompt
+}
+
+fn compact_web_session(session_id: &str) -> io::Result<(usize, usize)> {
+    let mut sessions = web_chat_sessions()
+        .lock()
+        .map_err(|_| io::Error::other("web chat session store is unavailable"))?;
+    let session = sessions.entry(session_id.to_string()).or_default();
+    let result = runtime::compact_session(
+        session,
+        CompactionConfig {
+            preserve_recent_messages: 2,
+            max_estimated_tokens: 0,
+        },
+    );
+    let removed = result.removed_message_count;
+    let kept = result.compacted_session.messages.len();
+    *session = result.compacted_session;
+    Ok((removed, kept))
+}
+
+fn web_context_budget(model: Option<&str>) -> usize {
+    let model_window = model
+        .and_then(api::builtin_model_definition)
+        .map_or(128_000, |definition| definition.context_window as usize);
+    model_window.min(runtime::auto_compaction_threshold_from_env() as usize)
+}
+
+fn prepare_web_chat_prompt(session_id: &str, message: &str) -> io::Result<String> {
+    let sessions = web_chat_sessions()
+        .lock()
+        .map_err(|_| io::Error::other("web chat session store is unavailable"))?;
+    Ok(sessions
+        .get(session_id)
+        .map_or_else(|| message.to_string(), |session| web_session_prompt(session, message)))
+}
+
+fn record_web_chat_turn(session_id: &str, user: &str, assistant: &str) -> io::Result<usize> {
+    let mut sessions = web_chat_sessions()
+        .lock()
+        .map_err(|_| io::Error::other("web chat session store is unavailable"))?;
+    let session = sessions.entry(session_id.to_string()).or_default();
+    session
+        .push_user_text(user)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: assistant.to_string(),
+        }]))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(runtime::estimate_session_tokens(session))
+}
+
 #[derive(Debug, Deserialize)]
 struct TestConnectionRequest {
     provider: String,
     api_key: String,
     base_url: Option<String>,
     model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderModelsRequest {
+    provider: String,
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeveloperConnectionRequest {
+    directory: String,
+    #[serde(default)]
+    production: bool,
+}
+
+fn integration_workspace(default_output_dir: &Path, requested: &str) -> io::Result<PathBuf> {
+    let directory = resolve_output_directory(default_output_dir, requested)?;
+    let directory = directory.canonicalize().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot open workspace {}: {error}", directory.display()),
+        )
+    })?;
+    if !directory.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The selected workspace is not a folder.",
+        ));
+    }
+    Ok(directory)
+}
+
+fn command_output(program: &str, args: &[&str], directory: &Path) -> io::Result<(bool, String)> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(directory)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+        (false, true) => stdout.trim().to_string(),
+        (true, false) => stderr.trim().to_string(),
+        (true, true) => String::new(),
+    };
+    let bounded = if combined.chars().count() > 80_000 {
+        let tail: String = combined.chars().rev().take(80_000).collect();
+        format!("… earlier output omitted …\n{}", tail.chars().rev().collect::<String>())
+    } else {
+        combined
+    };
+    Ok((output.status.success(), bounded))
+}
+
+fn developer_connection_status(default_output_dir: &Path, requested: &str) -> io::Result<serde_json::Value> {
+    let directory = integration_workspace(default_output_dir, requested)?;
+
+    let (git_repository, _) = command_output(
+        "git",
+        &["rev-parse", "--is-inside-work-tree"],
+        &directory,
+    )
+    .unwrap_or((false, String::new()));
+    let remote = if git_repository {
+        command_output("git", &["remote", "get-url", "origin"], &directory)
+            .ok()
+            .filter(|(ok, _)| *ok)
+            .map(|(_, value)| value)
+    } else {
+        None
+    };
+    let branch = if git_repository {
+        command_output("git", &["branch", "--show-current"], &directory)
+            .ok()
+            .filter(|(ok, _)| *ok)
+            .map(|(_, value)| value)
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    let dirty = git_repository
+        && command_output("git", &["status", "--porcelain"], &directory)
+            .ok()
+            .is_some_and(|(ok, value)| ok && !value.is_empty());
+    let github_status = command_output("gh", &["auth", "status", "--active"], &directory);
+    let (github_installed, github_connected, github_detail) = match github_status {
+        Ok((ok, detail)) => (true, ok, detail),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            false,
+            false,
+            "GitHub CLI is not installed. Install `gh`, then connect again.".to_string(),
+        ),
+        Err(error) => (true, false, error.to_string()),
+    };
+
+    let vercel_status = command_output("vercel", &["whoami"], &directory);
+    let (vercel_installed, vercel_connected, vercel_detail) = match vercel_status {
+        Ok((ok, detail)) => (true, ok, detail),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            false,
+            false,
+            "Vercel CLI is not installed. Install `vercel`, then connect again.".to_string(),
+        ),
+        Err(error) => (true, false, error.to_string()),
+    };
+    let project_file = directory.join(".vercel/project.json");
+    let project_id = fs::read_to_string(&project_file)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|value| value["projectId"].as_str().map(str::to_string));
+
+    Ok(json!({
+        "ok": true,
+        "directory": directory.display().to_string(),
+        "github": {
+            "installed": github_installed,
+            "connected": github_connected,
+            "detail": github_detail,
+            "git_repository": git_repository,
+            "remote": remote,
+            "branch": branch,
+            "dirty": dirty,
+        },
+        "vercel": {
+            "installed": vercel_installed,
+            "connected": vercel_connected,
+            "detail": vercel_detail,
+            "linked": project_id.is_some(),
+            "project_id": project_id,
+        }
+    }))
+}
+
+fn launch_developer_login(provider: &str, directory: &Path) -> io::Result<String> {
+    let (program, check_args, login_command) = match provider {
+        "github" => (
+            "gh",
+            &["--version"][..],
+            "gh auth login --web --git-protocol https",
+        ),
+        "vercel" => ("vercel", &["--version"][..], "vercel login"),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unknown developer connection.",
+            ));
+        }
+    };
+    command_output(program, check_args, directory).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("The {program} CLI is not installed."),
+            )
+        } else {
+            error
+        }
+    })?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let terminal_command = format!(
+            "cd {} && {}",
+            shell_single_quote(directory.to_string_lossy().as_ref()),
+            login_command
+        );
+        let terminal_command = terminal_command.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+            terminal_command
+        );
+        let output = Command::new("osascript").args(["-e", &script]).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        return Ok(format!(
+            "Opened Terminal for {provider} login. Finish authentication there, then press Refresh status."
+        ));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = login_command;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Interactive connection currently opens macOS Terminal and is unavailable on this platform.",
+        ))
+    }
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn push_workspace_to_github(directory: &Path) -> io::Result<String> {
+    let (is_repository, _) = command_output(
+        "git",
+        &["rev-parse", "--is-inside-work-tree"],
+        directory,
+    )?;
+    if !is_repository {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The selected workspace is not a Git repository.",
+        ));
+    }
+    let (has_origin, _) = command_output("git", &["remote", "get-url", "origin"], directory)?;
+    if !has_origin {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "This repository has no `origin` remote. Add one before pushing.",
+        ));
+    }
+    let (ok, output) = command_output(
+        "git",
+        &["push", "--set-upstream", "origin", "HEAD"],
+        directory,
+    )?;
+    if ok {
+        Ok(if output.is_empty() {
+            "Current branch pushed to GitHub.".to_string()
+        } else {
+            output
+        })
+    } else {
+        Err(io::Error::other(if output.is_empty() {
+            "Git push failed.".to_string()
+        } else {
+            output
+        }))
+    }
+}
+
+fn deploy_workspace_to_vercel(directory: &Path, production: bool) -> io::Result<String> {
+    let args = if production {
+        &["--prod", "--yes"][..]
+    } else {
+        &["--yes"][..]
+    };
+    let (ok, output) = command_output("vercel", args, directory)?;
+    if ok {
+        Ok(if output.is_empty() {
+            "Vercel deployment completed.".to_string()
+        } else {
+            output
+        })
+    } else {
+        Err(io::Error::other(if output.is_empty() {
+            "Vercel deployment failed.".to_string()
+        } else {
+            output
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,12 +449,15 @@ struct AutomationRunRequest {
     workflow: Option<serde_json::Value>,
     /// Saved workflow id (loaded from disk when workflow body omitted).
     id: Option<String>,
+    provider: Option<String>,
     model: Option<String>,
     openai_api_key: Option<String>,
     anthropic_api_key: Option<String>,
     gemini_api_key: Option<String>,
     xai_api_key: Option<String>,
     kimi_api_key: Option<String>,
+    openrouter_api_key: Option<String>,
+    nous_api_key: Option<String>,
     openai_base_url: Option<String>,
     gemini_base_url: Option<String>,
     xai_base_url: Option<String>,
@@ -135,8 +498,55 @@ pub fn launch() -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
     };
 
     let url = format!("http://127.0.0.1:{port}/");
-    open_browser(&url)?;
+    if env::var_os("CLAWIE_WEBUI_EMBEDDED").is_none() {
+        open_browser(&url)?;
+    }
     Ok((url, output_dir))
+}
+
+/// Start the Web UI in its own session so it survives the launching terminal.
+#[cfg(unix)]
+pub fn launch_detached() -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    unsafe extern "C" { fn setsid() -> i32; }
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let handshake = env::temp_dir().join(format!("clawie-webui-{}-{nonce}.json", std::process::id()));
+    let mut command = Command::new(env::current_exe()?);
+    command.arg("webui").env("CLAWIE_WEBUI_DAEMON", "1")
+        .env("CLAWIE_WEBUI_HANDSHAKE", &handshake)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and does not access Rust state.
+    unsafe { command.pre_exec(|| if setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }); }
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    loop {
+        if let Ok(bytes) = fs::read(&handshake) {
+            let _ = fs::remove_file(&handshake);
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let url = value["url"].as_str().ok_or("Web UI did not return a URL")?.to_string();
+            return Ok((url, PathBuf::from(value["output_dir"].as_str().ok_or("Web UI did not return an output directory")?)));
+        }
+        if let Some(status) = child.try_wait()? { return Err(format!("Web UI exited during startup: {status}").into()); }
+        if started.elapsed() >= Duration::from_secs(15) { let _ = child.kill(); let _ = child.wait(); let _ = fs::remove_file(&handshake); return Err("Web UI startup timed out".into()); }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn launch_detached() -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
+    Err("Detached Web UI is not supported on this platform".into())
+}
+
+pub fn announce_daemon(url: &str, output_dir: &Path) -> io::Result<()> {
+    if let Some(path) = env::var_os("CLAWIE_WEBUI_HANDSHAKE") {
+        let path = PathBuf::from(path);
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, json!({"url": url, "output_dir": output_dir}).to_string())?;
+        fs::rename(temp, path)?;
+    }
+    Ok(())
 }
 
 /// Keeps the Web UI process available from the macOS menu bar ("C" status item).
@@ -287,7 +697,7 @@ pub fn keep_alive_in_menu_bar(url: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn keep_alive_in_menu_bar(_url: &str) {}
+pub fn keep_alive_in_menu_bar(_url: &str) { loop { thread::park(); } }
 
 fn documents_output_dir() -> io::Result<PathBuf> {
     let home = env::var_os("HOME")
@@ -338,6 +748,12 @@ fn handle_connection(stream: &mut TcpStream, output_dir: &Path) -> io::Result<()
 
     match request_line {
         line if line.starts_with("GET / ") => write_html_response(stream, WEB_UI_HTML),
+        line if line.starts_with("GET /clawie-mascot.png ") => write_binary_response(
+            stream,
+            "200 OK",
+            "image/png",
+            &clawie_mascot_png(),
+        ),
         line if line.starts_with("GET /manifest.webmanifest ") => write_response(
             stream,
             "200 OK",
@@ -350,7 +766,7 @@ fn handle_connection(stream: &mut TcpStream, output_dir: &Path) -> io::Result<()
             "application/javascript; charset=utf-8",
             SERVICE_WORKER_JS,
         ),
-        line if line.starts_with("GET /icon.svg ") => {
+        line if line.starts_with("GET /icon.svg ") || line.starts_with("GET /icon.svg?") => {
             write_response(stream, "200 OK", "image/svg+xml", WEB_APP_ICON_SVG)
         }
         line if line.starts_with("GET /health ") => {
@@ -606,8 +1022,22 @@ fn handle_connection(stream: &mut TcpStream, output_dir: &Path) -> io::Result<()
             write_json_response(stream, "200 OK", r#"{"ok":true}"#)
         }
         line if line.starts_with("POST /test-connection ") => {
-            let payload: TestConnectionRequest =
+            let mut payload: TestConnectionRequest =
                 parse_json_body(&request, header_end, "test connection")?;
+            let provider = normalize_provider(&payload.provider);
+            if clean_api_key(Some(&payload.api_key)).is_none()
+                && matches!(provider.as_str(), "openrouter" | "nous")
+            {
+                let settings = read_webui_settings();
+                let key_name = if provider == "openrouter" {
+                    "OPENROUTER_API_KEY"
+                } else {
+                    "NOUS_API_KEY"
+                };
+                if let Some(saved_key) = setting_string(&settings, key_name) {
+                    payload.api_key = saved_key;
+                }
+            }
             match test_api_connection(&payload) {
                 Ok(_) => write_json_response(stream, "200 OK", r#"{"ok":true}"#),
                 Err(e) => write_json_response(
@@ -617,36 +1047,183 @@ fn handle_connection(stream: &mut TcpStream, output_dir: &Path) -> io::Result<()
                 ),
             }
         }
+        line if line.starts_with("POST /api/provider-models ") => {
+            let payload: ProviderModelsRequest =
+                parse_json_body(&request, header_end, "provider models")?;
+            match discover_provider_models(&payload) {
+                Ok(models) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": true, "provider": normalize_provider(&payload.provider), "models": models}).to_string(),
+                ),
+                Err(error) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": false, "error": error.to_string()}).to_string(),
+                ),
+            }
+        }
+        line if line.starts_with("POST /api/developer-connections/status ") => {
+            let payload: DeveloperConnectionRequest =
+                parse_json_body(&request, header_end, "developer connection status")?;
+            match developer_connection_status(output_dir, &payload.directory) {
+                Ok(status) => write_json_response(stream, "200 OK", &status.to_string()),
+                Err(error) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": false, "error": error.to_string()}).to_string(),
+                ),
+            }
+        }
+        line if line.starts_with("POST /api/developer-connections/github/connect ") => {
+            let payload: DeveloperConnectionRequest =
+                parse_json_body(&request, header_end, "GitHub connection")?;
+            let result = integration_workspace(output_dir, &payload.directory)
+                .and_then(|directory| launch_developer_login("github", &directory));
+            match result {
+                Ok(message) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": true, "message": message}).to_string(),
+                ),
+                Err(error) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": false, "error": error.to_string()}).to_string(),
+                ),
+            }
+        }
+        line if line.starts_with("POST /api/developer-connections/github/push ") => {
+            let payload: DeveloperConnectionRequest =
+                parse_json_body(&request, header_end, "GitHub push")?;
+            let result = integration_workspace(output_dir, &payload.directory)
+                .and_then(|directory| push_workspace_to_github(&directory));
+            match result {
+                Ok(output) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": true, "output": output}).to_string(),
+                ),
+                Err(error) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": false, "error": error.to_string()}).to_string(),
+                ),
+            }
+        }
+        line if line.starts_with("POST /api/developer-connections/vercel/connect ") => {
+            let payload: DeveloperConnectionRequest =
+                parse_json_body(&request, header_end, "Vercel connection")?;
+            let result = integration_workspace(output_dir, &payload.directory)
+                .and_then(|directory| launch_developer_login("vercel", &directory));
+            match result {
+                Ok(message) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": true, "message": message}).to_string(),
+                ),
+                Err(error) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": false, "error": error.to_string()}).to_string(),
+                ),
+            }
+        }
+        line if line.starts_with("POST /api/developer-connections/vercel/deploy ") => {
+            let payload: DeveloperConnectionRequest =
+                parse_json_body(&request, header_end, "Vercel deploy")?;
+            let result = integration_workspace(output_dir, &payload.directory).and_then(|directory| {
+                deploy_workspace_to_vercel(&directory, payload.production)
+            });
+            match result {
+                Ok(output) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": true, "output": output, "production": payload.production}).to_string(),
+                ),
+                Err(error) => write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({"ok": false, "error": error.to_string()}).to_string(),
+                ),
+            }
+        }
         line if line.starts_with("POST /chat ") => {
             let payload: ChatRequest = parse_json_body(&request, header_end, "chat")?;
-            let response_data = run_clawie_prompt(
-                &payload.message,
-                payload.model.as_deref(),
-                payload.openai_api_key.as_deref(),
-                payload.anthropic_api_key.as_deref(),
-                payload.gemini_api_key.as_deref(),
-                payload.xai_api_key.as_deref(),
-                payload.kimi_api_key.as_deref(),
-                payload.openai_base_url.as_deref(),
-                payload.gemini_base_url.as_deref(),
-                payload.xai_base_url.as_deref(),
-                payload.kimi_base_url.as_deref(),
-                payload.lean_mode.as_deref(),
-                payload.max_turns,
-                payload.token_budget,
-            )?;
-            write_json_response(
-                stream,
-                "200 OK",
-                &json!({
-                    "ok": true,
-                    "reply": response_data["reply"],
-                    "input_tokens": response_data["input_tokens"],
-                    "output_tokens": response_data["output_tokens"],
-                    "estimated_cost": response_data["estimated_cost"],
-                })
-                .to_string(),
-            )
+            let session_id = web_session_id(payload.session_id.as_deref());
+            if payload.message.trim() == "/compact" {
+                let (removed, kept) = compact_web_session(&session_id)?;
+                let reply = if removed == 0 {
+                    "This session is already compact enough. You can continue here.".to_string()
+                } else {
+                    format!(
+                        "Compacted {removed} older messages into a session summary. Kept {kept} recent messages and continued in this same session."
+                    )
+                };
+                write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "reply": reply,
+                        "session_id": session_id,
+                        "compacted": true,
+                        "suggest_compact": false,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "estimated_cost": "$0.00",
+                    })
+                    .to_string(),
+                )
+            } else {
+                let prompt = prepare_web_chat_prompt(&session_id, &payload.message)?;
+                let response_data = run_clawie_prompt(
+                    &prompt,
+                    payload.provider.as_deref(),
+                    payload.model.as_deref(),
+                    payload.openai_api_key.as_deref(),
+                    payload.anthropic_api_key.as_deref(),
+                    payload.gemini_api_key.as_deref(),
+                    payload.xai_api_key.as_deref(),
+                    payload.kimi_api_key.as_deref(),
+                    payload.openrouter_api_key.as_deref(),
+                    payload.nous_api_key.as_deref(),
+                    payload.openai_base_url.as_deref(),
+                    payload.gemini_base_url.as_deref(),
+                    payload.xai_base_url.as_deref(),
+                    payload.kimi_base_url.as_deref(),
+                    payload.lean_mode.as_deref(),
+                    payload.max_turns,
+                    payload.token_budget,
+                )?;
+                let assistant_record = response_data["clarification"]["question"]
+                    .as_str()
+                    .or_else(|| response_data["reply"].as_str())
+                    .unwrap_or_default();
+                let context_tokens =
+                    record_web_chat_turn(&session_id, &payload.message, assistant_record)?;
+                let context_window = web_context_budget(payload.model.as_deref());
+                let suggest_compact = context_tokens >= context_window.saturating_mul(80) / 100;
+                write_json_response(
+                    stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "reply": response_data["reply"],
+                        "clarification": response_data["clarification"],
+                        "test_offer": response_data["test_offer"],
+                        "session_id": session_id,
+                        "context_tokens": context_tokens,
+                        "context_window": context_window,
+                        "suggest_compact": suggest_compact,
+                        "compacted": false,
+                        "input_tokens": response_data["input_tokens"],
+                        "output_tokens": response_data["output_tokens"],
+                        "estimated_cost": response_data["estimated_cost"],
+                    })
+                    .to_string(),
+                )
+            }
         }
         line if line.starts_with("POST /upload ") => {
             let payload: UploadRequest = parse_json_body(&request, header_end, "upload")?;
@@ -1313,13 +1890,13 @@ struct TerminalConnection {
 
 fn terminal_connection() -> TerminalConnection {
     let settings = read_webui_settings();
-    let provider = env_value("CLAWIE_PROVIDER")
-        .or_else(|| setting_string(&settings, "provider"))
+    let provider = setting_string(&settings, "provider")
+        .or_else(|| env_value("CLAWIE_PROVIDER"))
         .or_else(|| setting_string(&settings, "preferredProvider"))
         .unwrap_or_else(|| "openai".to_string());
     let provider = normalize_provider(&provider);
-    let model = env_value("CLAWIE_MODEL")
-        .or_else(|| setting_string(&settings, "model"))
+    let model = setting_string(&settings, "model")
+        .or_else(|| env_value("CLAWIE_MODEL"))
         .unwrap_or_else(|| default_model_for_provider(&provider).to_string());
     let (key_names, url_names): (&[&str], &[&str]) = match provider.as_str() {
         "anthropic" => (&["ANTHROPIC_API_KEY"], &["ANTHROPIC_BASE_URL"]),
@@ -1329,13 +1906,17 @@ fn terminal_connection() -> TerminalConnection {
             &["MOONSHOT_API_KEY", "KIMI_API_KEY"],
             &["MOONSHOT_BASE_URL"],
         ),
+        "openrouter" => (&["OPENROUTER_API_KEY"], &["OPENROUTER_BASE_URL"]),
+        "nous" => (&["NOUS_API_KEY"], &["NOUS_BASE_URL"]),
         _ => (&["OPENAI_API_KEY"], &["OPENAI_BASE_URL"]),
     };
     let terminal_key = first_env_value(key_names);
     let api_key = terminal_key
         .clone()
         .or_else(|| first_setting_value(&settings, key_names));
-    let base_url = first_env_value(url_names).or_else(|| first_setting_value(&settings, url_names));
+    let base_url = first_env_value(url_names)
+        .or_else(|| first_setting_value(&settings, url_names))
+        .or_else(|| provider_default_base_url(&provider).map(str::to_string));
     let credential_source = if terminal_key.is_some() {
         "terminal environment"
     } else if api_key.is_some() {
@@ -1388,6 +1969,8 @@ fn normalize_provider(provider: &str) -> String {
         "gemini" | "google" => "gemini",
         "xai" | "grok" => "xai",
         "kimi" | "moonshot" => "kimi",
+        "openrouter" | "open-router" => "openrouter",
+        "nous" | "nous research" | "nous-research" | "nousresearch" => "nous",
         _ => "openai",
     }
     .to_string()
@@ -1399,7 +1982,17 @@ fn default_model_for_provider(provider: &str) -> &'static str {
         "gemini" => "gemini-1.5-pro",
         "xai" => "grok-3",
         "kimi" => "moonshot-v1-auto",
+        "openrouter" => "openrouter/auto",
+        "nous" => "openrouter/auto",
         _ => "gpt-4.1",
+    }
+}
+
+fn provider_default_base_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "nous" => Some("https://inference-api.nousresearch.com/v1"),
+        _ => None,
     }
 }
 
@@ -1451,14 +2044,19 @@ fn test_api_connection(req: &TestConnectionRequest) -> Result<(), Box<dyn std::e
             )
             .into())
         }
-    } else if req.provider == "openai" {
+    } else if matches!(req.provider.as_str(), "openai" | "openrouter" | "nous") {
+        let default_url = provider_default_base_url(&req.provider)
+            .unwrap_or("https://api.openai.com/v1");
         let url = req
             .base_url
             .as_deref()
-            .unwrap_or("https://api.openai.com/v1")
+            .unwrap_or(default_url)
             .trim_end_matches('/');
         let url = format!("{}/chat/completions", url);
-        let model = req.model.as_deref().unwrap_or("gpt-4o");
+        let model = req
+            .model
+            .as_deref()
+            .unwrap_or_else(|| default_model_for_provider(&req.provider));
 
         let response = client
             .post(&url)
@@ -1487,7 +2085,8 @@ fn test_api_connection(req: &TestConnectionRequest) -> Result<(), Box<dyn std::e
                 text
             };
             Err(format!(
-                "OpenAI API returned status {}: {}",
+                "{} API returned status {}: {}",
+                req.provider,
                 status.as_u16(),
                 err_msg
             )
@@ -1593,14 +2192,91 @@ fn test_api_connection(req: &TestConnectionRequest) -> Result<(), Box<dyn std::e
     }
 }
 
+fn discover_provider_models(
+    req: &ProviderModelsRequest,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let provider = normalize_provider(&req.provider);
+    if !matches!(provider.as_str(), "openrouter" | "nous") {
+        return Err("Live model discovery is currently available for OpenRouter and Nous Research.".into());
+    }
+
+    let settings = read_webui_settings();
+    let key_name = if provider == "openrouter" {
+        "OPENROUTER_API_KEY"
+    } else {
+        "NOUS_API_KEY"
+    };
+    let api_key = clean_api_key(req.api_key.as_deref())
+        .map(str::to_string)
+        .or_else(|| env_value(key_name))
+        .or_else(|| setting_string(&settings, key_name))
+        .ok_or_else(|| {
+            let article = if provider == "openrouter" { "an" } else { "a" };
+            format!("Add {article} {provider} API key before loading models.")
+        })?;
+    let base_url = provider_default_base_url(&provider).expect("supported provider has base URL");
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let response = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", "Clawie/1.0")
+        .send()?;
+    let status = response.status();
+    let payload: serde_json::Value = response.json()?;
+    if !status.is_success() {
+        let message = payload
+            .pointer("/error/message")
+            .or_else(|| payload.get("detail"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("The provider rejected the model catalog request.");
+        return Err(format!("{} returned status {}: {message}", provider, status.as_u16()).into());
+    }
+
+    let source = payload
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| payload.as_array())
+        .ok_or("The provider returned an unsupported model catalog response.")?;
+    let mut models = source
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id);
+            Some(json!({
+                "id": id,
+                "name": name,
+                "context_length": entry.get("context_length").and_then(serde_json::Value::as_u64)
+            }))
+        })
+        .collect::<Vec<_>>();
+    models.sort_by(|left, right| {
+        let left = left.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+        let right = right.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+        left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
+    });
+    Ok(models)
+}
+
 fn run_clawie_prompt(
     message: &str,
+    provider: Option<&str>,
     model: Option<&str>,
     openai_api_key: Option<&str>,
     anthropic_api_key: Option<&str>,
     gemini_api_key: Option<&str>,
     xai_api_key: Option<&str>,
     kimi_api_key: Option<&str>,
+    openrouter_api_key: Option<&str>,
+    nous_api_key: Option<&str>,
     openai_base_url: Option<&str>,
     gemini_base_url: Option<&str>,
     xai_base_url: Option<&str>,
@@ -1668,6 +2344,26 @@ fn run_clawie_prompt(
             cmd.env("MOONSHOT_BASE_URL", url.trim());
         }
     }
+    let selected_provider = normalize_provider(provider.unwrap_or("openai"));
+    if matches!(selected_provider.as_str(), "openrouter" | "nous") {
+        let settings = read_webui_settings();
+        let (submitted_key, key_name) = if selected_provider == "openrouter" {
+            (openrouter_api_key, "OPENROUTER_API_KEY")
+        } else {
+            (nous_api_key, "NOUS_API_KEY")
+        };
+        let provider_key = clean_api_key(submitted_key)
+            .map(str::to_string)
+            .or_else(|| env_value(key_name))
+            .or_else(|| setting_string(&settings, key_name));
+        if let Some(key) = provider_key {
+            cmd.env("OPENAI_API_KEY", key);
+        }
+        if let Some(base_url) = provider_default_base_url(&selected_provider) {
+            cmd.env("OPENAI_BASE_URL", base_url);
+        }
+        cmd.env("CLAW_PROVIDER", "openai");
+    }
     if let Some(lm) = lean_mode {
         if !lm.trim().is_empty() {
             cmd.env("CLAWIE_LEAN_MODE", lm);
@@ -1679,6 +2375,7 @@ fn run_clawie_prompt(
     if let Some(tb) = token_budget {
         cmd.env("CLAWIE_MAX_BUDGET_TOKENS", tb.to_string());
     }
+    cmd.env("CLAWIE_CLARIFICATION_MODE", "web");
     let output = cmd
         .arg("--output-format")
         .arg("json")
@@ -1701,9 +2398,25 @@ fn run_clawie_prompt(
             .as_str()
             .unwrap_or("$0.00")
             .to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let clarification = stderr
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("CLAWIE_CLARIFICATION:")
+                    .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            })
+            .map(|mut value| {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("original_message".to_string(), json!(prompt));
+                }
+                value
+            });
+        let test_offer = response_includes_modification(&parsed) && clarification.is_none();
 
         return Ok(json!({
             "reply": if reply.is_empty() { "Clawie finished without text output.".to_string() } else { reply },
+            "clarification": clarification,
+            "test_offer": test_offer,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "estimated_cost": estimated_cost,
@@ -1716,6 +2429,26 @@ fn run_clawie_prompt(
     } else {
         stderr
     }))
+}
+
+fn response_includes_modification(parsed: &serde_json::Value) -> bool {
+    parsed["tool_uses"].as_array().is_some_and(|tool_uses| {
+        tool_uses.iter().any(|tool| {
+            tool.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| {
+                    matches!(
+                        name,
+                        "write_file"
+                            | "edit_file"
+                            | "apply_edit"
+                            | "Write"
+                            | "Edit"
+                            | "NotebookEdit"
+                    )
+                })
+        })
+    })
 }
 
 // ── Automations persistence + run-once executor ─────────────────────────────
@@ -2142,12 +2875,15 @@ fn execute_automation_action(
         let max_turns = payload.max_turns.or(Some(8));
         let result = run_clawie_prompt(
             &prompt,
+            payload.provider.as_deref(),
             payload.model.as_deref(),
             payload.openai_api_key.as_deref(),
             payload.anthropic_api_key.as_deref(),
             payload.gemini_api_key.as_deref(),
             payload.xai_api_key.as_deref(),
             payload.kimi_api_key.as_deref(),
+            payload.openrouter_api_key.as_deref(),
+            payload.nous_api_key.as_deref(),
             payload.openai_base_url.as_deref(),
             payload.gemini_base_url.as_deref(),
             payload.xai_base_url.as_deref(),
@@ -2275,6 +3011,28 @@ fn write_response(
     )
 }
 
+fn write_binary_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\ncache-control: public, max-age=3600\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncontent-security-policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\nconnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)
+}
+
+fn clawie_mascot_png() -> Vec<u8> {
+    let configured = env::var_os("CLAWIE_MASCOT_PATH").map(PathBuf::from);
+    configured
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+        .unwrap_or_else(|| include_bytes!("../../../../../clawie-pixel-shrimp.png").to_vec())
+}
+
 fn open_browser(url: &str) -> io::Result<()> {
     let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
         ("open", vec![url])
@@ -2291,8 +3049,8 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Clawie Workspace</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%A6%90%3C/text%3E%3C/svg%3E">
+  <title>Clawie Session · Workspace</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=shrimp">
   <link rel="manifest" href="/manifest.webmanifest">
   <meta name="theme-color" content="#09090b">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -3295,6 +4053,11 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       border: 4px solid #0f172a;
       box-shadow: inset 0 10px 0 rgba(255,255,255,0.2), inset 0 -8px 0 rgba(0,0,0,0.3);
     }
+    .agent.robot-agent::after {
+      opacity: 1;
+      border-color: #94a3b8;
+    }
+    .instance-room.closed .status-beacon { background: #64748b; box-shadow: none; }
     .agent.robot-agent::before {
       background: #64748b !important;
       border: 4px solid #0f172a;
@@ -3832,6 +4595,139 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     .message.thinking .message-body {
       color: var(--text-muted);
     }
+
+    .clarification-card {
+      margin-top: 0.7rem;
+      padding: 0.85rem;
+      border: 1px solid rgba(var(--accent-rgb), 0.36);
+      border-left: 3px solid var(--accent);
+      border-radius: 5px 12px 12px 12px;
+      background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.1), rgba(255,255,255,0.025) 60%);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.2), inset 0 1px rgba(255,255,255,0.035);
+    }
+    .clarification-kicker {
+      margin-bottom: 0.4rem;
+      color: var(--accent);
+      font-family: var(--font-code);
+      font-size: 0.64rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+    .clarification-question {
+      color: var(--text-primary);
+      font-size: 0.88rem;
+      font-weight: 600;
+      line-height: 1.45;
+    }
+    .clarification-options {
+      display: grid;
+      gap: 0.45rem;
+      margin-top: 0.75rem;
+    }
+    .clarification-option {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      padding: 0.62rem 0.72rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: rgba(0,0,0,0.18);
+      color: var(--text-secondary);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease, transform 0.12s ease;
+    }
+    .clarification-option:hover,
+    .clarification-option:focus-visible,
+    .clarification-option.is-selected {
+      outline: none;
+      border-color: rgba(var(--accent-rgb), 0.72);
+      background: rgba(var(--accent-rgb), 0.13);
+      color: var(--text-primary);
+      transform: translateX(2px);
+    }
+    .clarification-index {
+      display: grid;
+      place-items: center;
+      width: 1.45rem;
+      height: 1.45rem;
+      flex: none;
+      border: 1px solid rgba(var(--accent-rgb), 0.45);
+      border-radius: 5px;
+      color: var(--accent);
+      font-family: var(--font-code);
+      font-size: 0.65rem;
+    }
+    .clarification-custom {
+      display: flex;
+      gap: 0.45rem;
+      margin-top: 0.55rem;
+    }
+    .clarification-custom input {
+      min-width: 0;
+      flex: 1;
+      padding: 0.58rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-input);
+      color: var(--text-primary);
+      font: inherit;
+    }
+    .clarification-custom input:focus {
+      outline: none;
+      border-color: rgba(var(--accent-rgb), 0.7);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .clarification-submit {
+      padding: 0.58rem 0.72rem;
+      border: 1px solid rgba(var(--accent-rgb), 0.48);
+      border-radius: 8px;
+      background: rgba(var(--accent-rgb), 0.16);
+      color: var(--accent);
+      cursor: pointer;
+      font-weight: 700;
+    }
+    .clarification-hint {
+      margin-top: 0.55rem;
+      color: var(--text-muted);
+      font-family: var(--font-code);
+      font-size: 0.62rem;
+    }
+    .context-compact-card {
+      margin-top: 0.7rem;
+      padding: 0.75rem;
+      border: 1px solid rgba(var(--accent-rgb), 0.42);
+      border-radius: 9px;
+      background: rgba(var(--accent-rgb), 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    .context-compact-copy strong {
+      display: block;
+      color: var(--text-primary);
+      font-size: 0.78rem;
+    }
+    .context-compact-copy span {
+      color: var(--text-muted);
+      font-size: 0.68rem;
+    }
+    .context-compact-action {
+      flex: none;
+      padding: 0.52rem 0.68rem;
+      border: 1px solid rgba(var(--accent-rgb), 0.55);
+      border-radius: 7px;
+      background: var(--accent);
+      color: #111113;
+      font-family: var(--font-code);
+      font-size: 0.68rem;
+      font-weight: 800;
+      cursor: pointer;
+    }
     .thinking-dots::after {
       content: "";
       animation: thinkingDots 1.2s steps(4, end) infinite;
@@ -3931,7 +4827,35 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       padding: 0 0.15rem;
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
       gap: 0.5rem;
+    }
+
+    .mascot-status-control {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .mascot-status-control select {
+      appearance: none;
+      color: var(--text-secondary);
+      background-color: var(--subtle-bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.2rem 1.45rem 0.2rem 0.55rem;
+      font: 600 0.65rem/1 var(--font-code);
+      cursor: pointer;
+      background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%), linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+      background-position: calc(100% - 0.7rem) 50%, calc(100% - 0.45rem) 50%;
+      background-size: 0.25rem 0.25rem, 0.25rem 0.25rem;
+      background-repeat: no-repeat;
+    }
+    .mascot-status-control select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
 
     .chat-input-row textarea {
@@ -4229,11 +5153,14 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     }
     .settings-tabs {
       display: flex;
-      gap: 1.5rem;
+      gap: clamp(0.85rem, 3vw, 1.5rem);
       border-bottom: 1px solid var(--border);
       padding: 0 1.5rem;
       background: rgba(255, 255, 255, 0.01);
+      overflow-x: auto;
+      scrollbar-width: none;
     }
+    .settings-tabs::-webkit-scrollbar { display: none; }
     .settings-tab-btn {
       background: transparent;
       border: none;
@@ -4243,6 +5170,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       font-weight: 600;
       cursor: pointer;
       position: relative;
+      white-space: nowrap;
       transition: color 0.2s ease;
     }
     .settings-tab-btn:hover {
@@ -4367,6 +5295,119 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       color: var(--text-muted);
       line-height: 1.45;
     }
+    .provider-catalog-tools {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.55rem;
+      align-items: center;
+    }
+    .provider-catalog-tools input {
+      min-width: 0;
+    }
+    .provider-model-status {
+      min-height: 1rem;
+      color: var(--text-muted);
+      font-size: 0.72rem;
+      line-height: 1.4;
+    }
+    .provider-model-status.success { color: #86efac; }
+    .provider-model-status.error { color: #fca5a5; }
+    .provider-key-row[hidden] { display: none; }
+    .developer-connections {
+      display: grid;
+      gap: 0.75rem;
+    }
+    .developer-connection-row {
+      display: grid;
+      grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+      gap: 0.85rem;
+      align-items: center;
+      padding: 0.9rem;
+      background: color-mix(in srgb, var(--bg-card) 72%, transparent);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+    .developer-connection-mark {
+      width: 2.25rem;
+      height: 2.25rem;
+      display: grid;
+      place-items: center;
+      border-radius: 0.7rem;
+      color: var(--accent);
+      background: rgba(var(--accent-rgb), 0.1);
+      border: 1px solid rgba(var(--accent-rgb), 0.25);
+      font: 800 0.72rem/1 var(--font-code, monospace);
+    }
+    .developer-connection-mark svg {
+      width: 1.25rem;
+      height: 1.25rem;
+      display: block;
+      fill: currentColor;
+    }
+    .developer-connection-mark.vercel-mark svg {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linejoin: round;
+    }
+    .developer-connection-copy {
+      min-width: 0;
+    }
+    .developer-connection-heading {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.22rem;
+      color: var(--text-primary);
+      font-size: 0.86rem;
+      font-weight: 700;
+    }
+    .developer-connection-detail {
+      color: var(--text-muted);
+      font-size: 0.72rem;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .developer-connection-actions {
+      display: flex;
+      gap: 0.45rem;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .developer-connection-actions button {
+      white-space: nowrap;
+    }
+    .developer-workspace {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: var(--text-muted);
+      font: 0.7rem/1.45 var(--font-code, monospace);
+      overflow-wrap: anywhere;
+    }
+    .developer-connection-log {
+      min-height: 5.5rem;
+      max-height: 13rem;
+      margin: 0;
+      padding: 0.85rem;
+      overflow: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: #0b0b0d;
+      color: #d7d7db;
+      font: 0.72rem/1.55 var(--font-code, monospace);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    @media (max-width: 760px) {
+      .developer-connection-row {
+        grid-template-columns: 2.25rem minmax(0, 1fr);
+      }
+      .developer-connection-actions {
+        grid-column: 1 / -1;
+        justify-content: flex-start;
+      }
+    }
     .theme-options {
       display: flex;
       gap: 0.75rem;
@@ -4435,6 +5476,9 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         height: calc(100vh - 24px);
       }
       #settings-modal .modal-body {
+        grid-template-columns: 1fr;
+      }
+      .provider-catalog-tools {
         grid-template-columns: 1fr;
       }
     }
@@ -5086,6 +6130,449 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       color: var(--text-muted);
       display: block;
     }
+
+    /* Reference-led code landing: one calm canvas that becomes the editor on demand. */
+    :root {
+      --accent-rgb: 243, 105, 78;
+      --accent-hover: #ff7a5e;
+      --bg-main: #121212;
+      --bg-sidebar: #0f0f10;
+      --bg-card: #1b1b1c;
+      --bg-input: #1b1b1c;
+      --bg-code: #101011;
+      --border: #2b2b2d;
+      --border-hover: #444447;
+      --text-primary: #f1f0ee;
+      --text-secondary: #c6c3bf;
+      --text-muted: #817e7a;
+    }
+
+    .ambient-glow { display: none !important; }
+
+    .sidebar {
+      width: 304px;
+      padding: 1rem 0.85rem 0.85rem;
+      gap: 0.8rem;
+    }
+
+    #file-sidebar-content { gap: 0.75rem; }
+
+    .sidebar-search {
+      height: 40px;
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      padding: 0 0.8rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #19191a;
+      color: var(--text-muted);
+    }
+
+    .sidebar-search input {
+      min-width: 0;
+      width: 100%;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      box-shadow: none;
+      font-size: 0.86rem;
+    }
+
+    .sidebar-search input:focus { box-shadow: none; }
+
+    .sidebar-new-action {
+      height: 40px;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      padding: 0 0.85rem;
+      border: 1px solid #424244;
+      border-radius: 9px;
+      background: #333334;
+      color: #f4f3f1;
+      font: 500 0.87rem var(--font-ui);
+      cursor: pointer;
+    }
+
+    .sidebar-new-action:hover { background: #3b3b3c; }
+
+    .sidebar-title { padding: 0.25rem 0.45rem 0; }
+    .sidebar-title h2 {
+      font-size: 0.78rem;
+      letter-spacing: 0;
+      text-transform: none;
+      color: var(--text-secondary);
+    }
+
+    #current-folder {
+      border: 0;
+      background: transparent;
+      padding: 0.25rem 0.45rem;
+      color: var(--text-muted);
+    }
+
+    .file {
+      border-left-width: 2px;
+      border-radius: 7px;
+      padding: 0.48rem 0.55rem;
+      font-family: var(--font-ui);
+      font-size: 0.79rem;
+    }
+
+    .workspace {
+      background: var(--bg-main);
+    }
+
+    .workspace > header {
+      height: 58px;
+      padding: 0 1.35rem;
+      border-bottom-color: #242426;
+      background: rgba(18, 18, 18, 0.94);
+    }
+
+    .top-brand { letter-spacing: 0.04em; }
+    .plan-pill { display: none; }
+    .view-switch { margin-left: auto; }
+    .view-tab.active { background: #363638; }
+
+    main { padding: 0; align-items: stretch; }
+    .code-context-strip { display: none !important; }
+
+    .workspace-content-wrap {
+      max-width: none;
+      padding: 0;
+      gap: 0;
+    }
+
+    .workspace-content-wrap:not(.has-open-file) .chat-panel {
+      width: 100%;
+      max-width: none;
+      min-width: 0;
+      flex: 1;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+
+    .workspace-content-wrap:not(.has-open-file) .chat-header,
+    .workspace-content-wrap:not(.has-open-file) .editor-panel,
+    .workspace-content-wrap:not(.has-open-file) .code-split-handle {
+      display: none !important;
+    }
+
+    .workspace-content-wrap:not(.has-open-file) .chat-messages {
+      width: min(100%, 860px);
+      margin: 0 auto;
+      padding: clamp(2rem, 6vh, 4.5rem) 1.5rem 1.5rem;
+      background: transparent;
+    }
+
+    .workspace-content-wrap:not(.has-open-file).engaged .chat-messages {
+      padding-top: 1.5rem;
+    }
+
+    .workspace-content-wrap:not(.has-open-file) .chat-input-row {
+      width: min(calc(100% - 3rem), 860px);
+      margin: 0 auto;
+      padding: 0.65rem 0 1.2rem;
+      border: 0;
+      background: transparent;
+    }
+
+    .code-home {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: clamp(2rem, 5vh, 3.8rem);
+    }
+
+    .workspace-content-wrap.engaged .code-home,
+    .workspace-content-wrap.has-open-file .code-home { display: none; }
+
+    .code-home-greeting {
+      display: flex;
+      align-items: center;
+      gap: 0.8rem;
+    }
+
+    .code-home-mark {
+      width: 24px;
+      height: 24px;
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+      font-size: 1.3rem;
+      filter: drop-shadow(0 0 10px rgba(var(--accent-rgb), 0.26));
+    }
+
+    .code-home h1 {
+      font-size: clamp(1.55rem, 2.3vw, 2rem);
+      font-weight: 450;
+      letter-spacing: -0.035em;
+      color: var(--text-primary);
+    }
+
+    .website-reader-card {
+      display: grid;
+      gap: 0.65rem;
+      margin-top: 1rem;
+      padding: 0.9rem 1rem;
+      border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+      border-radius: var(--radius-md);
+      background: linear-gradient(120deg, rgba(var(--accent-rgb), 0.09), rgba(255,255,255,0.02));
+    }
+    .website-reader-head { display: flex; align-items: center; gap: 0.55rem; }
+    .website-reader-head svg { color: var(--accent); flex: none; }
+    .website-reader-head strong { color: var(--text-primary); font-size: 0.82rem; }
+    .website-reader-card p { margin: 0; color: var(--text-muted); font-size: 0.72rem; line-height: 1.45; }
+    .website-reader-form { display: flex; gap: 0.5rem; }
+    .website-reader-form input { min-width: 0; flex: 1; }
+    .website-reader-form button { flex: none; }
+    @media (max-width: 620px) { .website-reader-form { flex-direction: column; } }
+
+    .coding-overview {
+      width: min(100%, 720px);
+      border-radius: 14px;
+      background: #202021;
+      padding: 0.75rem;
+    }
+
+    .coding-overview-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      min-height: 34px;
+      margin-bottom: 0.65rem;
+    }
+
+    .overview-tabs, .overview-range { display: flex; gap: 0.3rem; align-items: center; }
+    .overview-tab, .overview-range span {
+      border: 0;
+      border-radius: 7px;
+      padding: 0.28rem 0.55rem;
+      background: transparent;
+      color: var(--text-muted);
+      font: 500 0.77rem var(--font-ui);
+    }
+    .overview-tab.active, .overview-range span.active {
+      background: #383839;
+      color: var(--text-primary);
+    }
+
+    .coding-stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px;
+    }
+
+    .coding-stat {
+      min-height: 68px;
+      padding: 0.62rem 0.68rem;
+      border-radius: 8px;
+      background: #363637;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-width: 0;
+    }
+
+    .coding-stat span {
+      font-size: 0.72rem;
+      color: #96928d;
+    }
+    .coding-stat strong {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #f1efec;
+      font-size: 0.9rem;
+      font-weight: 560;
+    }
+
+    .coding-activity {
+      display: grid;
+      grid-template-columns: repeat(24, minmax(8px, 1fr));
+      grid-auto-rows: 14px;
+      gap: 4px;
+      margin-top: 0.55rem;
+    }
+
+    .coding-activity span {
+      min-width: 0;
+      border-radius: 3px;
+      background: #39393a;
+    }
+    .coding-activity span.warm { background: rgba(var(--accent-rgb), 0.48); }
+    .coding-activity span.hot { background: var(--accent); }
+
+    .coding-overview-foot {
+      display: flex;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.75rem 0.1rem 0.05rem;
+      color: var(--text-muted);
+      font-size: 0.69rem;
+    }
+
+    .composer-shell {
+      position: relative;
+      min-height: 58px;
+      border-radius: 15px;
+      border-color: #474749;
+      padding-left: 0.8rem;
+      padding-right: 0.55rem;
+      background: #1c1c1d;
+    }
+
+    .composer-mascot {
+      position: absolute;
+      right: 13px;
+      top: -43px;
+      width: 58px;
+      height: 46px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      z-index: 3;
+      isolation: isolate;
+    }
+
+    .composer-mascot img {
+      width: 54px;
+      height: 44px;
+      object-fit: contain;
+      object-position: center;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      filter: drop-shadow(0 7px 0 rgba(0,0,0,0.24));
+      transition: filter 0.16s ease;
+      animation: mascot-idle 2.8s steps(2, end) infinite;
+    }
+
+    .composer-mascot:hover img,
+    .composer-mascot:focus-visible img {
+      filter: drop-shadow(0 7px 0 rgba(0,0,0,0.24)) drop-shadow(0 0 8px rgba(var(--accent-rgb), 0.45));
+    }
+    .composer-mascot:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+      border-radius: 6px;
+    }
+    .mascot-prop {
+      position: absolute;
+      pointer-events: none;
+      opacity: 0;
+      image-rendering: pixelated;
+    }
+    .mascot-cap {
+      top: 3px;
+      left: 21px;
+      width: 19px;
+      height: 6px;
+      border-top: 5px solid #1a1a1c;
+      border-right: 8px solid transparent;
+      transform: rotate(-4deg);
+    }
+    .mascot-cap::after {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: 13px;
+      width: 10px;
+      height: 3px;
+      background: var(--accent);
+    }
+    .mascot-book {
+      right: 1px;
+      bottom: 1px;
+      width: 22px;
+      height: 13px;
+      border: 3px solid #f26f3c;
+      border-top-width: 2px;
+      background: linear-gradient(90deg, #202024 46%, #f26f3c 47%, #f26f3c 53%, #202024 54%);
+      transform: skewY(-7deg);
+    }
+    .mascot-ball {
+      right: -1px;
+      bottom: -2px;
+      width: 14px;
+      height: 14px;
+      border: 2px solid #d7d7da;
+      border-radius: 50%;
+      background: radial-gradient(circle at 50% 45%, #25252a 0 3px, transparent 3px), #efeff1;
+      box-shadow: inset 3px -3px #a7a7ad;
+    }
+    .composer-mascot[data-scene="cap"] .mascot-cap,
+    .composer-mascot[data-scene="reading"] .mascot-book,
+    .composer-mascot[data-scene="football"] .mascot-ball { opacity: 1; }
+    .composer-mascot[data-scene="cap"] img { animation: mascot-tip-cap 1.2s steps(3, end) infinite; }
+    .composer-mascot[data-scene="reading"] img { animation: mascot-read 1.7s steps(2, end) infinite; }
+    .composer-mascot[data-scene="football"] img { animation: mascot-kick 1.35s steps(4, end) infinite; }
+    .composer-mascot[data-scene="football"] .mascot-ball { animation: mascot-ball 1.35s steps(4, end) infinite; }
+    .composer-mascot[data-scene="coding"] img { animation: mascot-code 0.95s steps(3, end) infinite; }
+    .composer-mascot[data-scene="coding"]::before {
+      content: "</>";
+      position: absolute;
+      top: -5px;
+      right: -5px;
+      color: var(--accent);
+      font: 700 8px/1 var(--font-code);
+      letter-spacing: -1px;
+      animation: mascot-code-cue 0.95s steps(2, end) infinite;
+    }
+    .composer-mascot.is-working img { animation: mascot-work 0.7s steps(3, end) infinite; }
+    .composer-mascot.is-working::after {
+      content: "•••";
+      position: absolute;
+      top: -3px;
+      right: -2px;
+      color: var(--accent);
+      font: 700 8px/1 var(--font-code);
+      letter-spacing: 1px;
+      animation: thinkingDots 1.2s steps(4, end) infinite;
+    }
+    @keyframes mascot-idle { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+    @keyframes mascot-tip-cap { 0%, 100% { transform: rotate(0); } 50% { transform: translateY(-2px) rotate(-5deg); } }
+    @keyframes mascot-read { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(1px) rotate(1deg); } }
+    @keyframes mascot-kick { 0%, 100% { transform: translateX(0); } 45% { transform: translateX(4px) rotate(2deg); } 60% { transform: translateX(-2px); } }
+    @keyframes mascot-ball { 0%, 40% { transform: translate(0, 0) rotate(0); } 75% { transform: translate(12px, -8px) rotate(90deg); } 100% { transform: translate(18px, 0) rotate(180deg); } }
+    @keyframes mascot-code { 0%, 100% { transform: translateY(0) rotate(0); } 35% { transform: translateY(-2px) rotate(-2deg); } 70% { transform: translateY(1px) rotate(2deg); } }
+    @keyframes mascot-code-cue { 0%, 100% { opacity: 0.35; transform: translateY(1px); } 50% { opacity: 1; transform: translateY(-2px); } }
+    @keyframes mascot-work { 0%, 100% { transform: translate(0, 0); } 35% { transform: translate(-2px, -2px); } 70% { transform: translate(2px, 0); } }
+
+    @media (prefers-reduced-motion: reduce) {
+      .composer-mascot img,
+      .composer-mascot .mascot-ball,
+      .composer-mascot[data-scene="coding"]::before,
+      .composer-mascot.is-working::after { animation: none; }
+    }
+
+    .workspace-content-wrap.has-open-file .composer-mascot {
+      width: 48px;
+      height: 39px;
+      top: -36px;
+    }
+    .workspace-content-wrap.has-open-file .composer-mascot img {
+      width: 46px;
+      height: 37px;
+    }
+
+    @media (max-width: 760px) {
+      .sidebar { width: 236px; }
+      .coding-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .coding-activity { grid-template-columns: repeat(18, minmax(8px, 1fr)); }
+      .coding-overview-foot { flex-direction: column; gap: 0.25rem; }
+      .workspace-content-wrap:not(.has-open-file) .chat-messages { padding-inline: 1rem; }
+      .workspace-content-wrap:not(.has-open-file) .chat-input-row { width: calc(100% - 2rem); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .message { animation: none; }
+    }
   </style>
 </head>
 <body>
@@ -5097,11 +6584,16 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     <!-- Sidebar -->
     <aside class="sidebar">
       <div id="file-sidebar-content">
+        <label class="sidebar-search" for="file-search">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.5" y2="16.5"></line></svg>
+          <input id="file-search" type="search" placeholder="Search project files" autocomplete="off">
+        </label>
+        <button class="sidebar-new-action" id="new-file" type="button" title="Create a new file">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+          <span>New file</span>
+        </button>
         <div class="sidebar-title">
-          <h2>Files</h2>
-          <button class="icon-btn-circle" id="new-file" title="Create a new file">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-          </button>
+          <h2>Project files</h2>
         </div>
         <div id="current-folder">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
@@ -5124,7 +6616,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
           <span class="brand-dot"></span>
           CLAWIE
         </div>
-        <div class="plan-pill">Workspace · <strong>Clawie WebUI</strong></div>
+        <div class="plan-pill">Workspace · <strong>Clawie Session</strong></div>
         <div class="view-switch" aria-label="Workspace view">
           <button class="view-tab active" id="code-view-tab" type="button" data-view="code">Code</button>
           <button class="view-tab" id="instance-view-tab" type="button" data-view="instance">Instance</button>
@@ -5170,22 +6662,51 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
             <div class="chat-header" style="height: 44px; border-bottom: 1px solid var(--border); background: rgba(0,0,0,0.15); display: flex; align-items: center; justify-content: space-between; padding: 0 1rem; flex: none;">
               <span style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); display: flex; align-items: center; gap: 0.5rem;">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
-                Chat
+                Clawie Session
               </span>
               <button id="chat-clear-btn" class="icon-btn-circle" title="Clear Chat" style="width: 24px; height: 24px;">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
               </button>
             </div>
             <div class="chat-messages" id="chat-messages">
-              <div class="message clawie">
-                <span class="message-label">Clawie</span>
-                <div class="message-body">
-                  <p>Hello — ready to help with this workspace.</p>
-                  <ul class="md-stack">
-                    <li>Open a file from the sidebar, or ask me to create one</li>
-                    <li>Use the chips below for common tasks</li>
-                  </ul>
+              <div class="code-home" id="code-home">
+                <div class="code-home-greeting">
+                  <span class="code-home-mark" aria-hidden="true">✳</span>
+                  <h1>What’s up next, Horatiu?</h1>
                 </div>
+                <section class="coding-overview" aria-label="Current Clawie coding session overview">
+                  <div class="coding-overview-head">
+                    <div class="overview-tabs">
+                      <button class="overview-tab active" type="button">Overview</button>
+                      <button class="overview-tab" type="button" disabled>Clawie Session</button>
+                    </div>
+                    <div class="overview-range" aria-label="Activity range"><span class="active">Now</span></div>
+                  </div>
+                  <div class="coding-stats">
+                    <div class="coding-stat"><span>Workspace files</span><strong id="home-files">—</strong></div>
+                    <div class="coding-stat"><span>Session tokens</span><strong id="home-tokens">0</strong></div>
+                    <div class="coding-stat"><span>Estimated cost</span><strong id="home-cost">$0.0000</strong></div>
+                    <div class="coding-stat"><span>Tasks sent</span><strong id="home-turns">0</strong></div>
+                    <div class="coding-stat"><span>Active file</span><strong id="home-file">No file open</strong></div>
+                    <div class="coding-stat"><span>Model</span><strong id="home-model">model</strong></div>
+                  </div>
+                  <div class="coding-activity" id="coding-activity" aria-label="Coding activity in this session"></div>
+                  <div class="coding-overview-foot">
+                    <span>Live data from this Clawie coding session</span>
+                    <span id="home-workspace">Loading workspace…</span>
+                  </div>
+                </section>
+                <section class="website-reader-card" aria-label="Read a website with Clawie">
+                  <div class="website-reader-head">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"></path></svg>
+                    <strong>Read a website</strong>
+                  </div>
+                  <p>Paste a public URL and Clawie will bring its useful structure and content into the coding conversation.</p>
+                  <div class="website-reader-form">
+                    <input id="website-reader-url" type="url" placeholder="https://example.com" aria-label="Website URL">
+                    <button class="settings-btn-save" id="website-reader-btn" type="button">Read website</button>
+                  </div>
+                </section>
               </div>
             </div>
             <div class="chat-input-row">
@@ -5197,6 +6718,12 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
                 <button class="suggestion-chip" type="button" id="chip-explain-selection" style="display: none;" onclick="applySelectionSuggestion()">Explain selection</button>
               </div>
               <div class="composer-shell">
+                <button class="composer-mascot" id="composer-mascot" type="button" data-scene="idle" title="Clawie is idle · click for another scene" aria-label="Clawie mascot, idle. Click to change scene.">
+                  <img src="/clawie-mascot.png" alt="" aria-hidden="true">
+                  <span class="mascot-prop mascot-cap" aria-hidden="true"></span>
+                  <span class="mascot-prop mascot-book" aria-hidden="true"></span>
+                  <span class="mascot-prop mascot-ball" aria-hidden="true"></span>
+                </button>
                 <span class="composer-model-chip" id="composer-model-chip" title="Active model">model</span>
                 <textarea id="chat-input" rows="1" placeholder="Ask Clawie to create or edit code…"></textarea>
                 <button class="icon-btn-circle" id="voice-input-btn" title="Start voice input" aria-label="Start voice input" style="width: 32px; height: 32px; border-radius: 50%; flex: none; display: flex; align-items: center; justify-content: center;">
@@ -5207,6 +6734,16 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
                 </button>
               </div>
               <div class="composer-hint">
+                <label class="mascot-status-control" for="mascot-scene-select">
+                  <span>Shrimp mood</span>
+                  <select id="mascot-scene-select" aria-label="Choose the shrimp mascot status">
+                    <option value="idle">Idle</option>
+                    <option value="cap">Ready</option>
+                    <option value="reading">Reading</option>
+                    <option value="football">Football</option>
+                    <option value="coding">Coding</option>
+                  </select>
+                </label>
                 <span>Open file is used as context when relevant</span>
                 <span>⌘/Ctrl+Enter send · Esc stop · ⌘/Ctrl+S save</span>
               </div>
@@ -5612,7 +7149,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     </div>
 
     <!-- Right Sidebar for Folder Selection -->
-    <aside class="right-sidebar">
+    <aside class="right-sidebar collapsed">
       <div class="right-sidebar-title">
         <h2>Folders</h2>
       </div>
@@ -5663,6 +7200,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       <div class="settings-tabs">
         <button class="settings-tab-btn active" type="button" data-tab="tab-appearance">Appearance</button>
         <button class="settings-tab-btn" type="button" data-tab="tab-provider">AI Provider</button>
+        <button class="settings-tab-btn" type="button" data-tab="tab-connections">Deploy</button>
         <button class="settings-tab-btn" type="button" data-tab="tab-limits">Lean & Limits</button>
       </div>
 
@@ -5787,10 +7325,16 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
                 <option value="gemini">Google (Gemini)</option>
                 <option value="xai">xAI (Grok)</option>
                 <option value="kimi">Moonshot AI (Kimi)</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="nous">Nous Research</option>
               </select>
             </div>
-            <div class="settings-group">
+            <div class="settings-group settings-wide">
               <label for="settings-model">Active AI Model</label>
+              <div class="provider-catalog-tools">
+                <input id="settings-model-search" type="search" placeholder="Filter loaded models" autocomplete="off" aria-label="Filter loaded models">
+                <button id="settings-load-models-btn" class="settings-btn-secondary" type="button">Load models</button>
+              </div>
               <select id="settings-model">
                 <option value="claude-3-5-sonnet">claude-3-5-sonnet</option>
                 <option value="gpt-4o">gpt-4o</option>
@@ -5806,6 +7350,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
                 <option value="moonshot-v1-128k">moonshot-v1-128k</option>
                 <option value="gpt-4.1">gpt-4.1</option>
               </select>
+              <div id="settings-model-status" class="provider-model-status">Choose OpenRouter or Nous Research, add its key, then load the models available to that key.</div>
             </div>
             <div class="settings-group settings-wide">
               <label>Connections</label>
@@ -5871,6 +7416,26 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
                   <label for="settings-kimi-url" style="font-size: 0.65rem; color: var(--text-muted); text-transform: none; letter-spacing: normal;">Custom Moonshot Base URL (optional)</label>
                   <input id="settings-kimi-url" placeholder="https://api.moonshot.cn/v1" autocomplete="off">
                 </div>
+                <div class="provider-key-row" data-provider-key="openrouter" style="display: flex; flex-direction: column; gap: 0.25rem;">
+                  <label for="settings-openrouter-key" style="font-size: 0.65rem; color: var(--text-muted); text-transform: none; letter-spacing: normal;">OpenRouter API Key</label>
+                  <div class="password-input-wrapper">
+                    <input id="settings-openrouter-key" type="password" placeholder="sk-or-v1-…" autocomplete="new-password">
+                    <button class="password-toggle-btn" type="button" data-target="settings-openrouter-key" title="Toggle visibility">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    </button>
+                  </div>
+                  <span id="settings-openrouter-key-state" class="settings-help">Not saved</span>
+                </div>
+                <div class="provider-key-row" data-provider-key="nous" style="display: flex; flex-direction: column; gap: 0.25rem;">
+                  <label for="settings-nous-key" style="font-size: 0.65rem; color: var(--text-muted); text-transform: none; letter-spacing: normal;">Nous Research API Key</label>
+                  <div class="password-input-wrapper">
+                    <input id="settings-nous-key" type="password" placeholder="Enter Nous API key" autocomplete="new-password">
+                    <button class="password-toggle-btn" type="button" data-target="settings-nous-key" title="Toggle visibility">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    </button>
+                  </div>
+                  <span id="settings-nous-key-state" class="settings-help">Not saved</span>
+                </div>
                 <div style="display: flex; align-items: center; gap: 1rem; margin-top: 0.25rem;">
                   <button id="settings-test-conn-btn" class="settings-btn-secondary" type="button" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;">Test Connection</button>
                   <div id="settings-conn-status-container" class="settings-connection-status" style="display: none;">
@@ -5879,6 +7444,62 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
                   </div>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Developer Connections Tab Pane -->
+        <div id="tab-connections" class="settings-tab-content">
+          <div class="settings-pane-grid">
+            <div class="settings-group settings-wide">
+              <label>Developer connections</label>
+              <p class="settings-help">Clawie uses the GitHub and Vercel CLIs already authenticated on this Mac. Keys never enter the Web UI.</p>
+              <div class="developer-workspace">
+                <span>WORKSPACE</span>
+                <span id="developer-connection-workspace">Choose a workspace</span>
+              </div>
+              <div class="developer-connections">
+                <section class="developer-connection-row" aria-labelledby="github-connection-title">
+                  <div class="developer-connection-mark github-mark" aria-hidden="true" title="GitHub">
+                    <svg viewBox="0 0 24 24" role="img" aria-label="GitHub"><path d="M12 2.2a9.8 9.8 0 0 0-3.1 19.1c.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 0 1.6 1 1.6 1 .9 1.6 2.4 1.1 3 .8.1-.7.4-1.1.6-1.4-2.2-.2-4.5-1.1-4.5-4.9 0-1.1.4-2 1-2.7-.1-.2-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.4 9.4 0 0 1 5.1 0c2-1.3 2.8-1 2.8-1 .5 1.4.2 2.5.1 2.7.6.7 1 1.6 1 2.7 0 3.8-2.3 4.7-4.5 4.9.4.3.7 1 .7 1.9v2.8c0 .3.2.6.7.5A9.8 9.8 0 0 0 12 2.2Z"/></svg>
+                  </div>
+                  <div class="developer-connection-copy">
+                    <div class="developer-connection-heading" id="github-connection-title">
+                      <span id="github-connection-dot" class="status-dot"></span>
+                      GitHub
+                    </div>
+                    <div id="github-connection-detail" class="developer-connection-detail">Checking Git repository and GitHub CLI…</div>
+                  </div>
+                  <div class="developer-connection-actions">
+                    <button id="github-connect-btn" class="settings-btn-secondary" type="button">Connect</button>
+                    <button id="github-push-btn" class="settings-btn-save" type="button">Push current branch</button>
+                  </div>
+                </section>
+                <section class="developer-connection-row" aria-labelledby="vercel-connection-title">
+                  <div class="developer-connection-mark vercel-mark" aria-hidden="true" title="Vercel">
+                    <svg viewBox="0 0 24 24" role="img" aria-label="Vercel"><path d="M12 4 21 20H3L12 4Z"/></svg>
+                  </div>
+                  <div class="developer-connection-copy">
+                    <div class="developer-connection-heading" id="vercel-connection-title">
+                      <span id="vercel-connection-dot" class="status-dot"></span>
+                      Vercel
+                    </div>
+                    <div id="vercel-connection-detail" class="developer-connection-detail">Checking Vercel CLI and project link…</div>
+                  </div>
+                  <div class="developer-connection-actions">
+                    <button id="vercel-connect-btn" class="settings-btn-secondary" type="button">Connect</button>
+                    <button id="vercel-preview-btn" class="settings-btn-secondary" type="button">Deploy preview</button>
+                    <button id="vercel-production-btn" class="settings-btn-save" type="button">Deploy production</button>
+                  </div>
+                </section>
+              </div>
+              <div class="developer-connection-actions" style="justify-content: flex-start;">
+                <button id="developer-connections-refresh-btn" class="settings-btn-secondary" type="button">Refresh status</button>
+              </div>
+            </div>
+            <div class="settings-group settings-wide">
+              <label for="developer-connection-log">Connection & deploy output</label>
+              <pre id="developer-connection-log" class="developer-connection-log" tabindex="0">No GitHub or Vercel action has run yet.</pre>
             </div>
           </div>
         </div>
@@ -5984,6 +7605,12 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     const chatMessages = document.querySelector('#chat-messages');
     const chatInput = document.querySelector('#chat-input');
     const chatSend = document.querySelector('#chat-send');
+    const composerMascot = document.querySelector('#composer-mascot');
+    const mascotSceneSelect = document.querySelector('#mascot-scene-select');
+    const mascotScenes = ['idle', 'cap', 'reading', 'football', 'coding'];
+    let webChatSessionId = sessionStorage.getItem('clawie-web-chat-session') || '';
+    const fileSearch = document.querySelector('#file-search');
+    const codeWorkspaceSplit = document.querySelector('#code-workspace-split');
     const codeViewTab = document.querySelector('#code-view-tab');
     const instanceViewTab = document.querySelector('#instance-view-tab');
     const automationsViewTab = document.querySelector('#automations-view-tab');
@@ -6020,6 +7647,12 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalCost = 0.0;
+    let workspaceFileCount = 0;
+    let codingTurnCount = 0;
+    let selectedModel = localStorage.getItem('clawie-model-setting') || 'gemini-1.5-pro';
+    let discoveredProviderModels = [];
+    const providerModelCatalogs = {};
+    let configuredProviderKeys = { openrouter: false, nous: false };
     const maxTokensLimit = 12000;
     let knownInstanceRooms = loadKnownInstanceRooms();
     let instanceZoom = Number(localStorage.getItem('clawie-instance-zoom') || '1');
@@ -6029,11 +7662,41 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
 
     const statusStates = new Set(['idle', 'busy', 'thinking', 'uploading', 'listening', 'saved', 'unsaved', 'error']);
 
+    function updateCodeHome() {
+      const totalUsed = totalInputTokens + totalOutputTokens;
+      const values = {
+        'home-files': workspaceFileCount.toLocaleString(),
+        'home-tokens': totalUsed.toLocaleString(),
+        'home-cost': `$${totalCost.toFixed(4)}`,
+        'home-turns': codingTurnCount.toLocaleString(),
+        'home-file': activeFileName || 'No file open',
+        'home-model': typeof selectedModel !== 'undefined' ? shortModelLabel(selectedModel) : 'model',
+        'home-workspace': locationPath?.value || 'Choose a workspace'
+      };
+      Object.entries(values).forEach(([id, value]) => {
+        const element = document.getElementById(id);
+        if (element) element.textContent = value;
+      });
+
+      const activity = document.getElementById('coding-activity');
+      if (activity) {
+        const activeCells = Math.min(codingTurnCount * 2, 96);
+        activity.replaceChildren();
+        for (let index = 0; index < 96; index++) {
+          const cell = document.createElement('span');
+          const distance = 96 - index;
+          if (distance <= activeCells) cell.className = distance <= Math.max(1, codingTurnCount) ? 'hot' : 'warm';
+          activity.append(cell);
+        }
+      }
+    }
+
     function setStatus(message, state = 'idle') {
       const nextState = statusStates.has(state) ? state : 'idle';
       status.textContent = message;
       status.className = 'status-pill ' + nextState;
       if (typeof updateCodeContextStrip === 'function') updateCodeContextStrip();
+      updateCodeHome();
       syncInstancePanel();
     }
 
@@ -6101,25 +7764,6 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         if (!response.ok || !result.ok) throw new Error(result.error || 'Could not scan instances');
         const instances = result.instances || [];
 
-        // Add virtual Automation Flow instance if active in last 1 hour
-        const lastActivity = Number(localStorage.getItem('clawie-last-automation-activity') || 0);
-        const isAutomationRecent = (Date.now() - lastActivity) < 3600000; // 1 hour
-        const isAutomationRunning = (Date.now() - lastActivity) < 300000; // 5 minutes
-        
-        if (isAutomationRecent) {
-          const elapsedSeconds = Math.floor((Date.now() - lastActivity) / 1000);
-          instances.push({
-            pid: 'automation-runner',
-            kind: 'Automation Flow',
-            status: isAutomationRunning ? 'running' : 'closed',
-            command: 'clawie --workflow-run',
-            elapsed_seconds: elapsedSeconds,
-            detectedAt: lastActivity,
-            lastSeen: new Date(lastActivity).toLocaleTimeString(),
-            active: isAutomationRunning
-          });
-        }
-
         const rooms = updateKnownInstanceRooms(instances);
         renderInstanceRooms(rooms);
         const closedCount = rooms.filter(instance => instance.status === 'closed').length;
@@ -6147,7 +7791,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     function loadKnownInstanceRooms() {
       try {
         const parsed = JSON.parse(localStorage.getItem('clawie-known-instances') || '[]');
-        return Array.isArray(parsed) ? parsed.filter(isCliRoom) : [];
+        return Array.isArray(parsed) ? parsed.filter(instance => String(instance?.pid) !== 'automation-runner' && isCliRoom(instance)) : [];
       } catch (_) {
         return [];
       }
@@ -6250,7 +7894,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
             <div class="server-rack" style="right: 22px; top: 58px; transform: scale(0.82); transform-origin: top right;"></div>
             <div class="plant" style="right: 28px; bottom: 22px;"></div>
             <div class="status-beacon" style="right: 34px; top: 36px;"></div>
-            <div class="agent ${isAutomation ? 'green robot-agent' : color} draggable-agent" data-agent-id="instance-${safeId}" data-name="${escapeText(agentName)}" data-pid="${escapeText(instance.pid || '')}" data-kind="${escapeText(instance.kind || 'Clawie CLI')}" data-status="${escapeText(status)}" style="left: 88px; top: 130px;"></div>
+            <div class="agent ${isAutomation ? 'green' : color} robot-agent draggable-agent" data-agent-id="instance-${safeId}" data-name="${escapeText(agentName)}" data-pid="${escapeText(instance.pid || '')}" data-kind="${escapeText(instance.kind || 'Clawie CLI')}" data-status="${escapeText(status)}" style="left: 88px; top: 130px;"></div>
             ${showTaskBoxes ? `
               <div class="task-box" style="left: 132px; top: 118px;"></div>
               <div class="task-box two" style="left: 158px; top: 138px;"></div>
@@ -6521,6 +8165,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         usageContainer.style.display = 'flex';
       }
       updateCodeContextStrip();
+      updateCodeHome();
       syncInstancePanel();
     }
 
@@ -6605,6 +8250,11 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     }
 
     function appendChatMessage(role, text, meta = null) {
+      if (role === 'user') {
+        codingTurnCount += 1;
+        codeWorkspaceSplit?.classList.add('engaged');
+        updateCodeHome();
+      }
       const message = document.createElement('div');
       message.className = 'message ' + role + (text === 'Thinking...' ? ' thinking' : '');
       const label = document.createElement('span');
@@ -6630,22 +8280,151 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       return message;
     }
 
+    function renderClarificationCard(data) {
+      const card = document.createElement('div');
+      card.className = 'clarification-card';
+      const kicker = document.createElement('div');
+      kicker.className = 'clarification-kicker';
+      kicker.textContent = data.kind === 'test_offer' ? 'Modification ready' : 'Clawie needs one choice';
+      const question = document.createElement('div');
+      question.className = 'clarification-question';
+      question.textContent = data.question || 'Which direction should I take?';
+      const options = document.createElement('div');
+      options.className = 'clarification-options';
+      const buttons = [];
+      const submitAnswer = answer => {
+        const clean = String(answer || '').trim();
+        if (!clean || card.dataset.answered) return;
+        card.dataset.answered = '1';
+        card.querySelectorAll('button, input').forEach(control => { control.disabled = true; });
+        if (data.kind === 'test_offer' && clean === 'Skip for now') {
+          appendChatMessage('user', clean);
+          setStatus('Ready · tests skipped', 'saved');
+          return;
+        }
+        if (data.kind === 'test_offer') {
+          sendChatMessage(`Test the code modification from the previous turn. Testing choice: ${clean}`, clean);
+          return;
+        }
+        const continuation = [
+          'Continue the original task using this clarification.',
+          `Original task: ${data.original_message || ''}`,
+          `Clarification question: ${data.question || ''}`,
+          `My answer: ${clean}`
+        ].join('\n');
+        sendChatMessage(continuation, clean);
+      };
+      (Array.isArray(data.options) ? data.options : []).forEach((option, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'clarification-option';
+        const number = document.createElement('span');
+        number.className = 'clarification-index';
+        number.textContent = String(index + 1);
+        const label = document.createElement('span');
+        label.textContent = option;
+        button.append(number, label);
+        button.addEventListener('click', () => submitAnswer(option));
+        button.addEventListener('focus', () => {
+          buttons.forEach(item => item.classList.toggle('is-selected', item === button));
+        });
+        button.addEventListener('keydown', event => {
+          if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+          event.preventDefault();
+          const delta = ['ArrowDown', 'ArrowRight'].includes(event.key) ? 1 : -1;
+          buttons[(index + delta + buttons.length) % buttons.length]?.focus();
+        });
+        buttons.push(button);
+        options.append(button);
+      });
+      const custom = document.createElement('div');
+      custom.className = 'clarification-custom';
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.placeholder = 'Type a different answer…';
+      input.setAttribute('aria-label', 'Type a custom clarification answer');
+      const submit = document.createElement('button');
+      submit.type = 'button';
+      submit.className = 'clarification-submit';
+      submit.textContent = 'Use';
+      submit.addEventListener('click', () => submitAnswer(input.value));
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          submitAnswer(input.value);
+        }
+      });
+      custom.append(input, submit);
+      const hint = document.createElement('div');
+      hint.className = 'clarification-hint';
+      hint.textContent = '↑↓ select · Enter confirm · or type your answer';
+      card.append(kicker, question, options, custom, hint);
+      requestAnimationFrame(() => buttons[0]?.focus());
+      return card;
+    }
+
+    function appendTestOffer() {
+      const message = appendChatMessage('clawie', '');
+      const body = message.querySelector('.message-body');
+      body.replaceChildren(renderClarificationCard({
+        kind: 'test_offer',
+        question: 'Do you want me to test this modification now?',
+        options: ['Run recommended tests', 'Run the full test suite', 'Skip for now'],
+        allow_custom: true
+      }));
+      const meta = message.querySelector('.message-meta');
+      if (meta) meta.textContent = 'waiting for your testing choice';
+    }
+
+    function appendCompactSuggestion(contextTokens, contextWindow) {
+      const message = appendChatMessage('clawie', '');
+      const body = message.querySelector('.message-body');
+      const card = document.createElement('div');
+      card.className = 'context-compact-card';
+      const copy = document.createElement('div');
+      copy.className = 'context-compact-copy';
+      const title = document.createElement('strong');
+      title.textContent = 'Context is nearly full';
+      const detail = document.createElement('span');
+      const percent = contextWindow ? Math.min(100, Math.round((contextTokens / contextWindow) * 100)) : 80;
+      detail.textContent = `${percent}% used · summarize older chat and keep working here`;
+      const action = document.createElement('button');
+      action.type = 'button';
+      action.className = 'context-compact-action';
+      action.textContent = '/compact';
+      action.title = 'Compact this chat and continue in the same session';
+      action.addEventListener('click', () => sendChatMessage('/compact'));
+      copy.append(title, detail);
+      card.append(copy, action);
+      body.replaceChildren(card);
+    }
+
     let chatAbort = null;
     function setChatBusy(busy) {
       chatSend.dataset.busy = busy ? '1' : '';
       chatSend.title = busy ? 'Stop generation' : 'Send message';
       chatSend.setAttribute('aria-label', busy ? 'Stop generation' : 'Send message');
+      composerMascot?.classList.toggle('is-working', busy);
+      if (composerMascot) {
+        const scene = composerMascot.dataset.scene || 'idle';
+        composerMascot.title = busy ? 'Clawie is working…' : `Clawie is ${scene} · click for another scene`;
+        composerMascot.setAttribute('aria-label', busy
+          ? 'Clawie mascot is working.'
+          : `Clawie mascot, ${scene}. Click to change scene.`);
+      }
     }
-    async function sendChatMessage() {
+    async function sendChatMessage(messageOverride = null, displayOverride = null) {
       if (chatAbort) {
         chatAbort.abort();
         return;
       }
-      const text = chatInput.value.trim();
+      const text = (typeof messageOverride === 'string' ? messageOverride : chatInput.value).trim();
       if (!text) return;
-      appendChatMessage('user', text);
-      chatInput.value = '';
-      chatInput.style.height = 'auto';
+      appendChatMessage('user', displayOverride || text);
+      if (typeof messageOverride !== 'string') {
+        chatInput.value = '';
+        chatInput.style.height = 'auto';
+      }
       chatAbort = new AbortController();
       setChatBusy(true);
       setStatus('Clawie is thinking...', 'thinking');
@@ -6657,12 +8436,16 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
           signal: chatAbort.signal,
           body: JSON.stringify({
             message: text,
+            session_id: webChatSessionId,
+            provider: selectedProvider,
             model: selectedModel,
             openai_api_key: localStorage.getItem('clawie-openai-key') || '',
             anthropic_api_key: localStorage.getItem('clawie-anthropic-key') || '',
             gemini_api_key: localStorage.getItem('clawie-gemini-key') || '',
             xai_api_key: localStorage.getItem('clawie-xai-key') || '',
             kimi_api_key: localStorage.getItem('clawie-kimi-key') || '',
+            openrouter_api_key: settingsOpenRouterKey?.value.trim() || '',
+            nous_api_key: settingsNousKey?.value.trim() || '',
             openai_base_url: localStorage.getItem('clawie-openai-url') || '',
             gemini_base_url: localStorage.getItem('clawie-gemini-url') || '',
             xai_base_url: localStorage.getItem('clawie-xai-url') || '',
@@ -6674,6 +8457,10 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         });
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || 'Chat failed');
+        if (result.session_id) {
+          webChatSessionId = result.session_id;
+          sessionStorage.setItem('clawie-web-chat-session', webChatSessionId);
+        }
         const inTok = result.input_tokens || 0;
         const outTok = result.output_tokens || 0;
         let costVal = 0.0;
@@ -6688,17 +8475,29 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         pending.append(label);
         const content = document.createElement('div');
         content.className = 'message-body';
-        content.innerHTML = formatMarkdown(result.reply);
+        if (result.clarification && result.clarification.question) {
+          content.append(renderClarificationCard(result.clarification));
+        } else {
+          content.innerHTML = formatMarkdown(result.reply);
+        }
         pending.append(content);
         const meta = document.createElement('div');
         meta.className = 'message-meta';
         const tokBits = [];
         if (inTok || outTok) tokBits.push(`${(inTok + outTok).toLocaleString()} tokens`);
         if (costVal) tokBits.push(`$${costVal.toFixed(4)}`);
-        meta.textContent = tokBits.length ? tokBits.join(' · ') : 'done';
+        meta.textContent = result.clarification
+          ? 'waiting for your answer'
+          : (tokBits.length ? tokBits.join(' · ') : 'done');
         pending.append(meta);
         updateUsageDisplay(inTok, outTok, costVal);
-        setStatus('Ready', 'saved');
+        setStatus(result.clarification ? 'Choose an answer to continue' : 'Ready', result.clarification ? 'idle' : 'saved');
+        if (result.suggest_compact) {
+          appendCompactSuggestion(result.context_tokens || 0, result.context_window || 0);
+        }
+        if (result.test_offer) {
+          appendTestOffer();
+        }
       } catch (error) {
         pending.classList.remove('thinking');
         pending.replaceChildren();
@@ -6750,6 +8549,8 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     });
 
     document.querySelector('#chat-clear-btn').addEventListener('click', () => {
+      webChatSessionId = '';
+      sessionStorage.removeItem('clawie-web-chat-session');
       chatMessages.innerHTML = `
         <div class="message clawie">
           <span class="message-label">Clawie</span>
@@ -6786,6 +8587,8 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
           if (!filename || !filename.trim()) return;
           targetFile = filename.trim();
           activeFileName = targetFile;
+          codeWorkspaceSplit?.classList.add('has-open-file', 'engaged');
+          updateCodeHome();
           
           document.querySelector('#editor-filename').innerHTML = `
             <span class="brand-dot" style="width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 6px var(--ok);"></span>
@@ -6816,6 +8619,22 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       chatInput.style.height = 'auto';
       chatInput.style.height = Math.min(chatInput.scrollHeight, 150) + 'px';
     };
+
+    const websiteReaderUrl = document.querySelector('#website-reader-url');
+    const websiteReaderBtn = document.querySelector('#website-reader-btn');
+    websiteReaderBtn?.addEventListener('click', () => {
+      const url = websiteReaderUrl?.value.trim() || '';
+      if (!/^https?:\/\//i.test(url)) {
+        websiteReaderUrl?.focus();
+        setStatus('Enter a public http(s) website URL', 'error');
+        return;
+      }
+      applySuggestion(`Read and analyze this website, then use its relevant structure and visual language as reference: ${url}`);
+      chatInput?.focus();
+    });
+    websiteReaderUrl?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') websiteReaderBtn?.click();
+    });
 
     function getFileIcon(filename) {
       const ext = filename.split('.').pop().toLowerCase();
@@ -6853,6 +8672,8 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         if (!response.ok || !result.ok) throw new Error(result.error || 'Could not load files');
         locationPath.value = result.directory;
         currentFolder.textContent = result.directory;
+        workspaceFileCount = result.files.length;
+        updateCodeHome();
         syncInstancePanel();
         fileList.replaceChildren();
         result.files.forEach(name => {
@@ -6867,6 +8688,13 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         });
       } catch (_) { fileList.textContent = 'Could not load files.'; }
     }
+
+    fileSearch?.addEventListener('input', () => {
+      const query = fileSearch.value.trim().toLowerCase();
+      document.querySelectorAll('#file-list .file').forEach(item => {
+        item.hidden = query.length > 0 && !item.title.toLowerCase().includes(query);
+      });
+    });
 
     const textarea = document.querySelector('#editor-textarea');
     const lineNumbers = document.querySelector('#editor-line-numbers');
@@ -7032,6 +8860,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         if (!response.ok || !result.ok) throw new Error(result.error || 'Open failed');
         
         activeFileName = name;
+        codeWorkspaceSplit?.classList.add('has-open-file', 'engaged');
         originalCode = result.code;
         improvementsCode = result.improvements || '';
         editorBaseline = result.code;
@@ -7051,6 +8880,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         item.classList.add('active');
         updateLineNumbers();
         updateCodeContextStrip();
+        updateCodeHome();
         syncInstancePanel();
         setStatus('Ready', 'saved');
       } catch (error) { setStatus(error.message, 'error'); }
@@ -7086,6 +8916,21 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     }
 
     chatSend.addEventListener('click', sendChatMessage);
+    function setMascotScene(scene) {
+      const nextScene = mascotScenes.includes(scene) ? scene : 'idle';
+      if (!composerMascot) return;
+      composerMascot.dataset.scene = nextScene;
+      if (mascotSceneSelect) mascotSceneSelect.value = nextScene;
+      if (!composerMascot.classList.contains('is-working')) {
+        composerMascot.title = `Clawie is ${nextScene} · choose another status below`;
+        composerMascot.setAttribute('aria-label', `Clawie mascot, ${nextScene}. Choose another status below.`);
+      }
+    }
+    mascotSceneSelect?.addEventListener('change', event => setMascotScene(event.target.value));
+    composerMascot?.addEventListener('click', () => {
+      const current = mascotScenes.indexOf(composerMascot.dataset.scene || 'idle');
+      setMascotScene(mascotScenes[(current + 1) % mascotScenes.length]);
+    });
     document.querySelector('#editor-save-btn').addEventListener('click', saveCurrentFile);
     document.addEventListener('keydown', event => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
@@ -7183,6 +9028,13 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     const settingsSaveBtn = document.querySelector('#settings-save-btn');
     const settingsAppTheme = document.querySelector('#settings-app-theme');
     const settingsModel = document.querySelector('#settings-model');
+    const builtinModelOptions = Array.from(settingsModel.options).map(option => ({
+      value: option.value,
+      label: option.textContent
+    }));
+    const settingsModelSearch = document.querySelector('#settings-model-search');
+    const settingsLoadModelsBtn = document.querySelector('#settings-load-models-btn');
+    const settingsModelStatus = document.querySelector('#settings-model-status');
     const settingsOpenAiKey = document.querySelector('#settings-openai-key');
     const settingsAnthropicKey = document.querySelector('#settings-anthropic-key');
     const settingsGeminiKey = document.querySelector('#settings-gemini-key');
@@ -7192,6 +9044,10 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     const settingsXaiUrl = document.querySelector('#settings-xai-url');
     const settingsKimiKey = document.querySelector('#settings-kimi-key');
     const settingsKimiUrl = document.querySelector('#settings-kimi-url');
+    const settingsOpenRouterKey = document.querySelector('#settings-openrouter-key');
+    const settingsNousKey = document.querySelector('#settings-nous-key');
+    const settingsOpenRouterKeyState = document.querySelector('#settings-openrouter-key-state');
+    const settingsNousKeyState = document.querySelector('#settings-nous-key-state');
     const settingsInstallApp = document.querySelector('#settings-install-app');
     const settingsInstallStatus = document.querySelector('#settings-install-status');
 
@@ -7206,6 +9062,18 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     const terminalConnection = document.querySelector('#terminal-connection');
     const terminalConnectionDetail = document.querySelector('#terminal-connection-detail');
     const terminalConnectionTestBtn = document.querySelector('#terminal-connection-test-btn');
+    const developerConnectionWorkspace = document.querySelector('#developer-connection-workspace');
+    const developerConnectionLog = document.querySelector('#developer-connection-log');
+    const developerConnectionsRefreshBtn = document.querySelector('#developer-connections-refresh-btn');
+    const githubConnectionDot = document.querySelector('#github-connection-dot');
+    const githubConnectionDetail = document.querySelector('#github-connection-detail');
+    const githubConnectBtn = document.querySelector('#github-connect-btn');
+    const githubPushBtn = document.querySelector('#github-push-btn');
+    const vercelConnectionDot = document.querySelector('#vercel-connection-dot');
+    const vercelConnectionDetail = document.querySelector('#vercel-connection-detail');
+    const vercelConnectBtn = document.querySelector('#vercel-connect-btn');
+    const vercelPreviewBtn = document.querySelector('#vercel-preview-btn');
+    const vercelProductionBtn = document.querySelector('#vercel-production-btn');
 
     const settingsFontUi = document.querySelector('#settings-font-ui');
     const settingsFontCode = document.querySelector('#settings-font-code');
@@ -7230,9 +9098,18 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       green: { rgb: '16, 185, 129', hover: '#059669' }
     };
 
+    const referenceLayoutVersion = '2026-10-code-home-v1';
+    const migratedReferenceLayout = localStorage.getItem('clawie-layout-version') !== referenceLayoutVersion;
+    if (migratedReferenceLayout) {
+      localStorage.setItem('clawie-layout-version', referenceLayoutVersion);
+      localStorage.setItem('clawie-left-sidebar', 'files');
+      localStorage.setItem('clawie-files-collapsed', 'false');
+      localStorage.setItem('clawie-folders-collapsed', 'true');
+      localStorage.setItem('clawie-sidebar-layout', 'expanded');
+    }
+
     let selectedTheme = localStorage.getItem('clawie-theme') || 'orange';
     let selectedAppTheme = localStorage.getItem('clawie-app-theme') || 'dark';
-    let selectedModel = localStorage.getItem('clawie-model-setting') || 'gemini-1.5-pro';
     let selectedProvider = localStorage.getItem('clawie-provider') || 'gemini';
     let selectedLeanMode = localStorage.getItem('clawie-lean-mode') || 'full';
     let selectedMaxTurns = parseInt(localStorage.getItem('clawie-max-turns') || '64', 10);
@@ -7254,9 +9131,11 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     let deferredInstallPrompt = null;
     let designPersistenceReady = false;
     let designSaveTimer = null;
+    let persistReferenceLayoutMigration = false;
 
     function webUiDesignSettings() {
       return {
+        layout_version: referenceLayoutVersion,
         theme: selectedTheme,
         app_theme: selectedAppTheme,
         font_ui: selectedFontUi,
@@ -7305,7 +9184,13 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         if (design.font_code) applyFontCode(design.font_code);
         if (design.layout_density) applyLayoutDensity(design.layout_density);
         if (design.sidebar_layout) applySidebarLayout(design.sidebar_layout);
-        if (design.left_sidebar) applyLeftSidebar(design.left_sidebar);
+        const savedLayoutIsCurrent = design.layout_version === referenceLayoutVersion;
+        if (savedLayoutIsCurrent && design.left_sidebar && !migratedReferenceLayout) {
+          applyLeftSidebar(design.left_sidebar);
+        } else if (!savedLayoutIsCurrent) {
+          applyLeftSidebar('files');
+          persistReferenceLayoutMigration = true;
+        }
         if (Array.isArray(design.custom_sidebar_items)) {
           selectedCustomSidebarItems = sanitizeCustomSidebarItems(design.custom_sidebar_items);
           localStorage.setItem('clawie-custom-sidebar-items', JSON.stringify(selectedCustomSidebarItems));
@@ -7323,6 +9208,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         console.warn('Failed to restore saved WebUI design settings', error);
       } finally {
         designPersistenceReady = true;
+        if (persistReferenceLayoutMigration) persistWebUiDesign();
       }
     }
 
@@ -7341,10 +9227,120 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         terminalConnectionDetail.textContent = ready
           ? `${label} · API key available from ${result.credential_source}${result.base_url_configured ? ' · custom base URL' : ''}`
           : `${label} · no API key is available to the terminal`;
+        if (result.model && result.model !== selectedModel && settingsModal.hidden) {
+          selectedModel = result.model;
+          if (result.provider) selectedProvider = result.provider;
+          localStorage.setItem('clawie-model-setting', selectedModel);
+          localStorage.setItem('clawie-provider', selectedProvider);
+          updateCodeContextStrip();
+          updateCodeHome();
+          syncInstancePanel();
+        }
       } catch (error) {
         terminalConnection.textContent = 'Terminal status unavailable';
         terminalConnection.className = 'status-pill error';
         terminalConnectionDetail.textContent = 'Could not read the terminal connection status.';
+      }
+    }
+
+    function developerConnectionBody(production = false) {
+      return JSON.stringify({
+        directory: locationPath.value,
+        production
+      });
+    }
+
+    function developerStatusLine(value, fallback) {
+      if (!value || typeof value !== 'string') return fallback;
+      return value.split('\n').find(line => line.trim())?.trim() || fallback;
+    }
+
+    function setDeveloperActionBusy(button, busy, busyLabel) {
+      if (!button) return;
+      if (busy) {
+        button.dataset.idleLabel = button.textContent;
+        button.textContent = busyLabel;
+        button.disabled = true;
+      } else {
+        button.textContent = button.dataset.idleLabel || button.textContent;
+        button.disabled = false;
+      }
+    }
+
+    async function refreshDeveloperConnections() {
+      const directory = locationPath.value.trim();
+      developerConnectionWorkspace.textContent = directory || 'Choose a workspace';
+      if (!directory) {
+        githubConnectionDot.className = 'status-dot error';
+        vercelConnectionDot.className = 'status-dot error';
+        githubConnectionDetail.textContent = 'Choose a workspace before connecting GitHub.';
+        vercelConnectionDetail.textContent = 'Choose a workspace before connecting Vercel.';
+        githubPushBtn.disabled = true;
+        vercelPreviewBtn.disabled = true;
+        vercelProductionBtn.disabled = true;
+        return;
+      }
+
+      developerConnectionsRefreshBtn.disabled = true;
+      developerConnectionsRefreshBtn.textContent = 'Checking…';
+      githubConnectionDot.className = 'status-dot testing';
+      vercelConnectionDot.className = 'status-dot testing';
+      try {
+        const response = await fetch('/api/developer-connections/status', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: developerConnectionBody()
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || 'Connection status unavailable');
+
+        const github = result.github || {};
+        const repository = github.git_repository
+          ? `${github.branch || 'detached HEAD'}${github.remote ? ` · ${github.remote}` : ' · no origin'}${github.dirty ? ' · uncommitted changes' : ''}`
+          : 'Selected folder is not a Git repository';
+        githubConnectionDot.className = 'status-dot ' + (github.connected ? 'success' : 'error');
+        githubConnectionDetail.textContent = `${developerStatusLine(github.detail, github.connected ? 'GitHub CLI connected' : 'GitHub CLI not connected')} · ${repository}`;
+        githubConnectBtn.disabled = github.installed === false;
+        githubPushBtn.disabled = !github.git_repository || !github.remote;
+
+        const vercel = result.vercel || {};
+        const project = vercel.linked
+          ? `Linked project ${vercel.project_id || ''}`.trim()
+          : 'Workspace is not linked yet; first deploy will link it';
+        vercelConnectionDot.className = 'status-dot ' + (vercel.connected ? 'success' : 'error');
+        vercelConnectionDetail.textContent = `${developerStatusLine(vercel.detail, vercel.connected ? 'Vercel CLI connected' : 'Vercel CLI not connected')} · ${project}`;
+        vercelConnectBtn.disabled = vercel.installed === false;
+        vercelPreviewBtn.disabled = !vercel.connected;
+        vercelProductionBtn.disabled = !vercel.connected;
+      } catch (error) {
+        githubConnectionDot.className = 'status-dot error';
+        vercelConnectionDot.className = 'status-dot error';
+        githubConnectionDetail.textContent = error.message || 'Could not read GitHub status.';
+        vercelConnectionDetail.textContent = error.message || 'Could not read Vercel status.';
+        developerConnectionLog.textContent = error.message || 'Connection status failed.';
+      } finally {
+        developerConnectionsRefreshBtn.disabled = false;
+        developerConnectionsRefreshBtn.textContent = 'Refresh status';
+      }
+    }
+
+    async function runDeveloperAction(endpoint, button, busyLabel, production = false) {
+      setDeveloperActionBusy(button, true, busyLabel);
+      developerConnectionLog.textContent = `${busyLabel} in ${locationPath.value}…`;
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: developerConnectionBody(production)
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || 'Action failed');
+        developerConnectionLog.textContent = result.output || result.message || 'Action completed.';
+      } catch (error) {
+        developerConnectionLog.textContent = `Error: ${error.message || 'Action failed'}`;
+      } finally {
+        setDeveloperActionBusy(button, false, busyLabel);
+        refreshDeveloperConnections();
       }
     }
 
@@ -7551,6 +9547,136 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     restoreWebUiDesign();
     refreshTerminalConnection();
 
+    function providerCatalogKeyInput(provider) {
+      if (provider === 'openrouter') return settingsOpenRouterKey;
+      if (provider === 'nous') return settingsNousKey;
+      return null;
+    }
+
+    function providerDisplayName(provider) {
+      if (provider === 'openrouter') return 'OpenRouter';
+      if (provider === 'nous') return 'Nous Research';
+      return provider;
+    }
+
+    function renderProviderModels(query = '') {
+      if (!discoveredProviderModels.length) return;
+      const normalized = query.trim().toLowerCase();
+      const current = settingsModel.value || selectedModel;
+      const visible = discoveredProviderModels.filter(model => {
+        if (!normalized) return true;
+        return `${model.name || ''} ${model.id}`.toLowerCase().includes(normalized);
+      });
+      settingsModel.replaceChildren();
+      visible.forEach(model => {
+        const option = document.createElement('option');
+        option.value = model.id;
+        const context = model.context_length ? ` · ${Number(model.context_length).toLocaleString()} ctx` : '';
+        option.textContent = `${model.name || model.id}${context}`;
+        option.title = model.id;
+        settingsModel.append(option);
+      });
+      if (visible.some(model => model.id === current)) {
+        settingsModel.value = current;
+      } else if (visible.some(model => model.id === selectedModel)) {
+        settingsModel.value = selectedModel;
+      }
+      settingsModel.disabled = visible.length === 0;
+      if (!visible.length) {
+        const empty = document.createElement('option');
+        empty.textContent = 'No matching models';
+        empty.value = '';
+        settingsModel.append(empty);
+      }
+    }
+
+    function updateProviderCatalogUi() {
+      const provider = settingsProvider.value;
+      const supportsCatalog = provider === 'openrouter' || provider === 'nous';
+      document.querySelectorAll('.provider-key-row').forEach(row => {
+        row.style.display = row.dataset.providerKey === provider ? 'flex' : 'none';
+      });
+      settingsLoadModelsBtn.disabled = !supportsCatalog;
+      settingsModelSearch.disabled = !supportsCatalog;
+      settingsModelSearch.placeholder = supportsCatalog
+        ? `Filter ${providerDisplayName(provider)} models`
+        : 'Live model discovery is available for OpenRouter and Nous Research';
+      if (supportsCatalog) {
+        discoveredProviderModels = providerModelCatalogs[provider] || [];
+        if (discoveredProviderModels.length) {
+          renderProviderModels(settingsModelSearch.value);
+          settingsModelStatus.textContent = `${discoveredProviderModels.length.toLocaleString()} models loaded from ${providerDisplayName(provider)}.`;
+          settingsModelStatus.className = 'provider-model-status success';
+        } else {
+          settingsModel.replaceChildren();
+          const current = document.createElement('option');
+          current.value = selectedModel;
+          current.textContent = selectedModel;
+          settingsModel.append(current);
+          settingsModel.disabled = false;
+          settingsModelStatus.textContent = `Add or use the saved ${providerDisplayName(provider)} key, then load its models.`;
+          settingsModelStatus.className = 'provider-model-status';
+        }
+      } else {
+        settingsModel.replaceChildren();
+        builtinModelOptions.forEach(model => {
+          const option = document.createElement('option');
+          option.value = model.value;
+          option.textContent = model.label;
+          settingsModel.append(option);
+        });
+        settingsModel.disabled = false;
+        if (builtinModelOptions.some(model => model.value === selectedModel)) {
+          settingsModel.value = selectedModel;
+        }
+        settingsModelStatus.textContent = 'The built-in Clawie model list is available for this provider.';
+        settingsModelStatus.className = 'provider-model-status';
+      }
+    }
+
+    async function loadProviderModels() {
+      const provider = settingsProvider.value;
+      if (provider !== 'openrouter' && provider !== 'nous') {
+        settingsModelStatus.textContent = 'Choose OpenRouter or Nous Research to load a live model catalog.';
+        settingsModelStatus.className = 'provider-model-status error';
+        return;
+      }
+      const keyInput = providerCatalogKeyInput(provider);
+      const hasSavedKey = configuredProviderKeys[provider];
+      if (!keyInput.value.trim() && !hasSavedKey) {
+        const article = provider === 'openrouter' ? 'an' : 'a';
+        settingsModelStatus.textContent = `Add ${article} ${providerDisplayName(provider)} API key first.`;
+        settingsModelStatus.className = 'provider-model-status error';
+        keyInput.focus();
+        return;
+      }
+      settingsLoadModelsBtn.disabled = true;
+      settingsLoadModelsBtn.textContent = 'Loading…';
+      settingsModelStatus.textContent = `Checking ${providerDisplayName(provider)}…`;
+      settingsModelStatus.className = 'provider-model-status';
+      try {
+        const response = await fetch('/api/provider-models', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ provider, api_key: keyInput.value.trim() || null })
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || 'Could not load models');
+        discoveredProviderModels = Array.isArray(result.models) ? result.models : [];
+        providerModelCatalogs[provider] = discoveredProviderModels;
+        settingsModelSearch.value = '';
+        renderProviderModels();
+        settingsModelStatus.textContent = `${discoveredProviderModels.length.toLocaleString()} models loaded. Choose one below.`;
+        settingsModelStatus.className = 'provider-model-status success';
+      } catch (error) {
+        settingsModelStatus.textContent = error.message || 'Could not load models.';
+        settingsModelStatus.className = 'provider-model-status error';
+      } finally {
+        settingsLoadModelsBtn.disabled = false;
+        settingsLoadModelsBtn.textContent = 'Load models';
+      }
+    }
+
     async function openSettingsPanel(focusTarget = 'openai') {
       try {
         const response = await fetch('/api/settings');
@@ -7571,6 +9697,8 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
           if (s.CLAWIE_LEAN_MODE) selectedLeanMode = s.CLAWIE_LEAN_MODE;
           if (s.CLAWIE_MAX_TURNS) selectedMaxTurns = parseInt(s.CLAWIE_MAX_TURNS, 10);
           if (s.CLAWIE_MAX_BUDGET_TOKENS) selectedTokenBudget = parseInt(s.CLAWIE_MAX_BUDGET_TOKENS, 10);
+          configuredProviderKeys.openrouter = Boolean(s.OPENROUTER_API_KEY_configured);
+          configuredProviderKeys.nous = Boolean(s.NOUS_API_KEY_configured);
         }
       } catch (e) {
         console.warn('Failed to load settings from backend, using local defaults', e);
@@ -7593,6 +9721,15 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       settingsXaiUrl.value = localStorage.getItem('clawie-xai-url') || '';
       settingsKimiKey.value = localStorage.getItem('clawie-kimi-key') || '';
       settingsKimiUrl.value = localStorage.getItem('clawie-kimi-url') || '';
+      settingsOpenRouterKey.value = '';
+      settingsNousKey.value = '';
+      settingsOpenRouterKeyState.textContent = configuredProviderKeys.openrouter
+        ? 'Saved securely in Clawie settings'
+        : 'Not saved';
+      settingsNousKeyState.textContent = configuredProviderKeys.nous
+        ? 'Saved securely in Clawie settings'
+        : 'Not saved';
+      updateProviderCatalogUi();
       
       applyAppTheme(selectedAppTheme);
       applyTheme(selectedTheme);
@@ -7737,6 +9874,7 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
         document.querySelectorAll('#settings-modal .settings-tab-content').forEach(c => c.classList.remove('active'));
         btn.classList.add('active');
         document.querySelector('#' + btn.dataset.tab).classList.add('active');
+        if (btn.dataset.tab === 'tab-connections') refreshDeveloperConnections();
       });
     });
 
@@ -7759,6 +9897,35 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       maxTurnsVal.textContent = settingsMaxTurns.value;
     });
 
+    settingsProvider.addEventListener('change', () => {
+      settingsModelSearch.value = '';
+      updateProviderCatalogUi();
+    });
+    settingsLoadModelsBtn.addEventListener('click', loadProviderModels);
+    settingsModelSearch.addEventListener('input', () => {
+      renderProviderModels(settingsModelSearch.value);
+    });
+
+    developerConnectionsRefreshBtn.addEventListener('click', refreshDeveloperConnections);
+    githubConnectBtn.addEventListener('click', () => {
+      runDeveloperAction('/api/developer-connections/github/connect', githubConnectBtn, 'Opening Terminal');
+    });
+    githubPushBtn.addEventListener('click', () => {
+      if (!window.confirm('Push the current branch to origin? Uncommitted changes are not included.')) return;
+      runDeveloperAction('/api/developer-connections/github/push', githubPushBtn, 'Pushing branch');
+    });
+    vercelConnectBtn.addEventListener('click', () => {
+      runDeveloperAction('/api/developer-connections/vercel/connect', vercelConnectBtn, 'Opening Terminal');
+    });
+    vercelPreviewBtn.addEventListener('click', () => {
+      if (!window.confirm('Create a Vercel preview deployment for this workspace?')) return;
+      runDeveloperAction('/api/developer-connections/vercel/deploy', vercelPreviewBtn, 'Deploying preview');
+    });
+    vercelProductionBtn.addEventListener('click', () => {
+      if (!window.confirm('Deploy this workspace to Vercel production? This can update the live site.')) return;
+      runDeveloperAction('/api/developer-connections/vercel/deploy', vercelProductionBtn, 'Deploying production', true);
+    });
+
     // Test Connection listener
     settingsTestConnBtn.addEventListener('click', async () => {
       const provider = settingsProvider.value;
@@ -7776,13 +9943,19 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
       } else if (provider === 'kimi') {
         key = settingsKimiKey.value.trim();
         baseUrl = settingsKimiUrl.value.trim();
+      } else if (provider === 'openrouter') {
+        key = settingsOpenRouterKey.value.trim();
+        baseUrl = 'https://openrouter.ai/api/v1';
+      } else if (provider === 'nous') {
+        key = settingsNousKey.value.trim();
+        baseUrl = 'https://inference-api.nousresearch.com/v1';
       } else {
         key = settingsOpenAiKey.value.trim();
         baseUrl = settingsOpenAiUrl.value.trim();
       }
       const model = settingsModel.value;
 
-      if (!key) {
+      if (!key && !configuredProviderKeys[provider]) {
         settingsConnStatusContainer.style.display = 'flex';
         const dot = settingsConnStatusContainer.querySelector('.status-dot');
         dot.className = 'status-dot error';
@@ -7930,20 +10103,36 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
           OPENAI_API_KEY: settingsOpenAiKey.value.trim() || null,
           ANTHROPIC_API_KEY: settingsAnthropicKey.value.trim() || null,
           GEMINI_API_KEY: settingsGeminiKey.value.trim() || null,
+          XAI_API_KEY: settingsXaiKey.value.trim() || null,
+          MOONSHOT_API_KEY: settingsKimiKey.value.trim() || null,
           OPENAI_BASE_URL: settingsOpenAiUrl.value.trim() || null,
           GEMINI_BASE_URL: settingsGeminiUrl.value.trim() || null,
+          XAI_BASE_URL: settingsXaiUrl.value.trim() || null,
+          MOONSHOT_BASE_URL: settingsKimiUrl.value.trim() || null,
           CLAWIE_LEAN_MODE: selectedLeanMode,
           CLAWIE_MAX_TURNS: selectedMaxTurns,
           CLAWIE_MAX_BUDGET_TOKENS: selectedTokenBudget,
           webui_design: webUiDesignSettings()
         };
-        await fetch('/api/settings', {
+        const openRouterKey = settingsOpenRouterKey.value.trim();
+        const nousKey = settingsNousKey.value.trim();
+        if (openRouterKey) payload.OPENROUTER_API_KEY = openRouterKey;
+        if (nousKey) payload.NOUS_API_KEY = nousKey;
+        payload.OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+        payload.NOUS_BASE_URL = 'https://inference-api.nousresearch.com/v1';
+        const response = await fetch('/api/settings', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(payload)
         });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || 'Could not save settings');
+        if (openRouterKey) configuredProviderKeys.openrouter = true;
+        if (nousKey) configuredProviderKeys.nous = true;
       } catch (e) {
         console.error('Failed to persist settings to backend disk', e);
+        setStatus(e.message || 'Could not save settings', 'error');
+        return;
       }
 
       settingsModal.hidden = true;
@@ -8103,12 +10292,13 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     renderInstanceRooms([]);
     setInstanceZoom(instanceZoom);
     const savedWorkspaceView = localStorage.getItem('clawie-workspace-view');
-    setWorkspaceView(['code', 'instance', 'automations'].includes(savedWorkspaceView) ? savedWorkspaceView : 'code');
+    setWorkspaceView(['code', 'instance', 'automations'].includes(savedWorkspaceView) ? savedWorkspaceView : 'instance');
     initializeAgentDragging();
     setInterval(tickElapsedTimers, 1000);
     setInterval(() => {
       if (!instancePage.hidden) refreshInstances();
     }, 7000);
+    setInterval(refreshTerminalConnection, 2000);
 
     async function initializeLocations() {
       try {
@@ -8337,7 +10527,9 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
     if (localStorage.getItem('clawie-files-collapsed') === 'true') {
       applyLeftSidebar('hidden');
     }
-    if (localStorage.getItem('clawie-folders-collapsed') === 'true') {
+    if (localStorage.getItem('clawie-folders-collapsed') === 'false') {
+      rightSidebar.classList.remove('collapsed');
+    } else {
       rightSidebar.classList.add('collapsed');
     }
 
@@ -9055,12 +11247,15 @@ const WEB_UI_HTML: &str = r##"<!doctype html>
 
     function chatAuthPayload() {
       return {
+        provider: typeof selectedProvider !== 'undefined' ? selectedProvider : undefined,
         model: typeof selectedModel !== 'undefined' ? selectedModel : undefined,
         openai_api_key: localStorage.getItem('clawie-openai-key') || '',
         anthropic_api_key: localStorage.getItem('clawie-anthropic-key') || '',
         gemini_api_key: localStorage.getItem('clawie-gemini-key') || '',
         xai_api_key: localStorage.getItem('clawie-xai-key') || '',
         kimi_api_key: localStorage.getItem('clawie-kimi-key') || '',
+        openrouter_api_key: settingsOpenRouterKey?.value.trim() || '',
+        nous_api_key: settingsNousKey?.value.trim() || '',
         openai_base_url: localStorage.getItem('clawie-openai-url') || '',
         gemini_base_url: localStorage.getItem('clawie-gemini-url') || '',
         xai_base_url: localStorage.getItem('clawie-xai-url') || '',
@@ -9573,7 +11768,7 @@ const WEB_APP_MANIFEST: &str = r##"{
   "theme_color": "#f97316",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "/icon.svg?v=shrimp",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
@@ -9581,11 +11776,7 @@ const WEB_APP_MANIFEST: &str = r##"{
   ]
 }"##;
 
-const WEB_APP_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#09090b"/>
-  <circle cx="256" cy="256" r="186" fill="#f97316" opacity=".18"/>
-  <text x="256" y="314" text-anchor="middle" font-size="260" font-family="Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji, sans-serif">🦐</text>
-</svg>"##;
+const WEB_APP_ICON_SVG: &str = include_str!("clawie-icon.svg");
 
 const SERVICE_WORKER_JS: &str = r##"self.addEventListener('install', event => {
   self.skipWaiting();
@@ -9605,13 +11796,166 @@ self.addEventListener('activate', event => {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_api_key, host_is_loopback, list_automations, list_code_files, load_workspace_files,
-        redact_settings_secrets, resolve_output_directory, safe_automation_id, safe_filename,
-        safe_relative_path, save_automation, save_workspace_files, SaveRequest,
+        clawie_mascot_png, clean_api_key, compact_web_session, host_is_loopback,
+        integration_workspace, list_automations, list_code_files, load_workspace_files,
+        normalize_provider, provider_default_base_url, record_web_chat_turn,
+        redact_settings_secrets, resolve_output_directory, response_includes_modification,
+        safe_automation_id, safe_filename, safe_relative_path, save_automation,
+        save_workspace_files, web_session_id, SaveRequest, WEB_UI_HTML,
     };
     use std::fs;
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn code_home_uses_live_clawie_fields_and_integrated_mascot() {
+        assert!(WEB_UI_HTML.contains("<title>Clawie Session · Workspace</title>"));
+        assert!(WEB_UI_HTML.contains("Workspace · <strong>Clawie Session</strong>"));
+        assert!(WEB_UI_HTML.contains("\n                Clawie Session\n"));
+        assert!(WEB_UI_HTML.contains("What’s up next, Horatiu?"));
+        assert!(WEB_UI_HTML.contains("Live data from this Clawie coding session"));
+        assert!(WEB_UI_HTML.contains("id=\"home-tokens\""));
+        assert!(WEB_UI_HTML.contains("id=\"home-files\""));
+        assert!(WEB_UI_HTML.contains("src=\"/clawie-mascot.png\""));
+        assert!(WEB_UI_HTML.contains("image-rendering: pixelated"));
+        assert!(WEB_UI_HTML.contains("data-scene=\"idle\""));
+        assert!(WEB_UI_HTML.contains("mascot-book"));
+        assert!(WEB_UI_HTML.contains("mascot-ball"));
+        assert!(WEB_UI_HTML.contains("id=\"mascot-scene-select\""));
+        assert!(WEB_UI_HTML.contains("value=\"coding\""));
+        assert!(WEB_UI_HTML.contains("@keyframes mascot-code"));
+        assert!(WEB_UI_HTML.contains("setMascotScene"));
+        assert!(WEB_UI_HTML.contains("composerMascot?.classList.toggle('is-working'"));
+        assert!(WEB_UI_HTML.contains("codeWorkspaceSplit?.classList.add('has-open-file'"));
+    }
+
+    #[test]
+    fn clarification_ui_supports_keyboard_choices_and_custom_answers() {
+        assert!(WEB_UI_HTML.contains("className = 'clarification-card'"));
+        assert!(WEB_UI_HTML.contains("['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']"));
+        assert!(WEB_UI_HTML.contains("Type a different answer…"));
+        assert!(WEB_UI_HTML.contains("waiting for your answer"));
+        assert!(WEB_UI_HTML.contains("original_message"));
+    }
+
+    #[test]
+    fn webui_offers_compact_and_keeps_the_same_session() {
+        assert!(WEB_UI_HTML.contains("Context is nearly full"));
+        assert!(WEB_UI_HTML.contains("action.textContent = '/compact'"));
+        assert!(WEB_UI_HTML.contains("session_id: webChatSessionId"));
+
+        let session_id = web_session_id(None);
+        for index in 0..4 {
+            record_web_chat_turn(
+                &session_id,
+                &format!("user message {index}"),
+                &format!("assistant message {index}"),
+            )
+            .expect("turn should be recorded");
+        }
+        let (removed, kept) = compact_web_session(&session_id).expect("session should compact");
+        assert!(removed > 0);
+        assert!(kept >= 2);
+        assert_eq!(web_session_id(Some(&session_id)), session_id);
+    }
+
+    #[test]
+    fn webui_offers_testing_after_a_real_code_edit() {
+        assert!(WEB_UI_HTML.contains("Do you want me to test this modification now?"));
+        assert!(WEB_UI_HTML.contains("Run recommended tests"));
+        assert!(WEB_UI_HTML.contains("Run the full test suite"));
+        assert!(WEB_UI_HTML.contains("Skip for now"));
+        assert!(response_includes_modification(&serde_json::json!({
+            "tool_uses": [{"name": "edit_file"}]
+        })));
+        assert!(!response_includes_modification(&serde_json::json!({
+            "tool_uses": [{"name": "read_file"}]
+        })));
+    }
+
+    #[test]
+    fn web_icons_use_the_shared_pixel_shrimp() {
+        assert!(super::WEB_UI_HTML.contains("href=\"/icon.svg?v=shrimp\""));
+        assert!(super::WEB_APP_MANIFEST.contains("\"src\": \"/icon.svg?v=shrimp\""));
+        assert!(super::WEB_APP_ICON_SVG.contains("#ed702d"));
+        assert!(super::WEB_APP_ICON_SVG.contains("#1d1d1f"));
+        assert!(!super::WEB_APP_ICON_SVG.contains("🦐"));
+    }
+
+    #[test]
+    fn mascot_asset_is_a_png() {
+        let mascot = clawie_mascot_png();
+        assert!(mascot.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+    }
+
+    #[test]
+    fn provider_catalog_ui_supports_openrouter_and_nous() {
+        assert!(WEB_UI_HTML.contains("<option value=\"openrouter\">OpenRouter</option>"));
+        assert!(WEB_UI_HTML.contains("<option value=\"nous\">Nous Research</option>"));
+        assert!(WEB_UI_HTML.contains("id=\"settings-load-models-btn\""));
+        assert!(WEB_UI_HTML.contains("fetch('/api/provider-models'"));
+        assert!(WEB_UI_HTML.contains("OPENROUTER_API_KEY"));
+        assert!(WEB_UI_HTML.contains("NOUS_API_KEY"));
+    }
+
+    #[test]
+    fn webui_exposes_github_and_vercel_connections() {
+        for expected in [
+            "id=\"github-connect-btn\"",
+            "id=\"github-push-btn\"",
+            "id=\"vercel-connect-btn\"",
+            "id=\"vercel-preview-btn\"",
+            "id=\"vercel-production-btn\"",
+            "fetch('/api/developer-connections/status'",
+            "'/api/developer-connections/github/push'",
+            "'/api/developer-connections/vercel/deploy'",
+            "Uncommitted changes are not included",
+            "This can update the live site",
+        ] {
+            assert!(WEB_UI_HTML.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn developer_connections_require_an_existing_absolute_workspace() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("clawie-connections-{nonce}"));
+        fs::create_dir_all(&root).expect("temp workspace");
+        let resolved = integration_workspace(&root, root.to_str().expect("absolute temp path"))
+            .expect("workspace should resolve");
+        assert_eq!(resolved, root.canonicalize().expect("canonical temp path"));
+        assert!(integration_workspace(&root, "relative/workspace").is_err());
+        assert!(integration_workspace(
+            &root,
+            root.join("missing").to_str().expect("missing absolute path")
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn webui_keeps_its_model_synced_with_terminal_settings() {
+        assert!(WEB_UI_HTML.contains("setInterval(refreshTerminalConnection, 2000)"));
+        assert!(WEB_UI_HTML.contains("result.model !== selectedModel"));
+        assert!(WEB_UI_HTML.contains("localStorage.setItem('clawie-model-setting', selectedModel)"));
+    }
+
+    #[test]
+    fn provider_catalogs_use_official_fixed_endpoints() {
+        assert_eq!(normalize_provider("OpenRouter"), "openrouter");
+        assert_eq!(normalize_provider("Nous Research"), "nous");
+        assert_eq!(
+            provider_default_base_url("openrouter"),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(
+            provider_default_base_url("nous"),
+            Some("https://inference-api.nousresearch.com/v1")
+        );
+    }
 
     #[test]
     fn rejects_paths_outside_the_documents_workspace() {
@@ -9762,6 +12106,8 @@ mod tests {
         let redacted = redact_settings_secrets(serde_json::json!({
             "provider": "xai",
             "OPENAI_API_KEY": "sk-secret",
+            "OPENROUTER_API_KEY": "sk-or-secret",
+            "NOUS_API_KEY": "nous-secret",
             "XAI_API_KEY": "",
             "model": "grok-3"
         }));
@@ -9769,6 +12115,8 @@ mod tests {
         assert_eq!(redacted["model"], "grok-3");
         assert!(redacted.get("OPENAI_API_KEY").is_none());
         assert_eq!(redacted["OPENAI_API_KEY_configured"], true);
+        assert_eq!(redacted["OPENROUTER_API_KEY_configured"], true);
+        assert_eq!(redacted["NOUS_API_KEY_configured"], true);
         assert_eq!(redacted["XAI_API_KEY_configured"], false);
     }
 

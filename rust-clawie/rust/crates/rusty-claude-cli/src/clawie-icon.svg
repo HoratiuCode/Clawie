@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280" shape-rendering="crispEdges">
+  <rect width="280" height="280" rx="48" fill="#f4f5f6" shape-rendering="auto"/>
+  <g transform="translate(30 50)">
+    <path fill="#ed702d" d="M168 12h12v24h-12z M204 24h12v12h-12z M192 36h12v12h-12z M60 48h60v12h-60z M180 48h12v12h-12z M36 60h72v12h-72z M24 72h144v12h-144z M180 72h24v12h-24z M24 84h168v12h-168z M132 96h48v12h-48z M60 96h24v24h-24z M96 96h24v24h-24z M132 108h36v12h-36z M12 96h36v36h-36z M72 120h12v12h-12z M96 120h12v12h-12z M120 120h12v12h-12z M144 120h12v12h-12z M168 120h24v12h-24z M24 132h36v12h-36z M192 132h24v12h-24z M36 144h60v12h-60z M48 156h24v12h-24z M84 156h24v12h-24z"/>
+    <path fill="#b34a22" d="M48 96h12v24h-12z M84 96h12v24h-12z M120 96h12v24h-12z"/>
+    <path fill="#1d1d1f" d="M132 36h24v12h-24z M120 48h48v12h-48z M108 60h96v12h-96z M168 72h12v12h-12z"/>
+  </g>
+</svg>

@@ -1,6 +1,8 @@
 <img src="./clawiev2.png" alt="Clawie" width="220" />
 
-# Clawie by ShrimpAI
+# Clawie by Jame
+
+**Current version: 0.2.0**
 
 Clawie is a packaged workspace that keeps both sides of the project together:
 
@@ -10,6 +12,15 @@ Clawie is a packaged workspace that keeps both sides of the project together:
 This repository exists so the full project is shareable and runnable from one folder.
 
 ## Key Features & Recent Updates
+
+### Terminal workspace
+
+The full-screen terminal interface has clickable session tabs, a workspace
+sidebar, and a theme picker with Clawie, Chrome, Classic, Clawie Red, Ocean,
+Mint, and Lavender styles. Theme choices are saved for the next launch. The
+sidebar can open the workspace folder, and visible file paths can be clicked
+to reveal them. Prompt suggestions appear as you type; press the right arrow
+to accept one. Use `/version` or `clawie --version` to check the running build.
 
 ### 1. Interactive Setup Wizard
 Configure your environment variables, provider, model, API key, and base URL interactively:
@@ -80,6 +91,18 @@ A gamified, real-time pixel-art dashboard showing active agent instances and sta
 
 ## Quick Start
 
+### macOS Web UI app
+
+To build an installable disk image on macOS, run `./scripts/package-macos-app.sh`.
+It creates `Clawie-<version>.dmg` in Documents. Open the disk image and drag
+Clawie into Applications, then launch it like any other app. The app bundles
+the local backend and opens the Web UI in its own window; it does not need an
+open terminal. The build requires Rust, the Apple command-line tools, and macOS.
+Pass an output path to the script to choose a different location.
+
+The local build is ad-hoc signed, not notarized by Apple. macOS may require
+opening it through Finder's Open action or approving it in Privacy & Security.
+
 1. Set up the workspace:
 ```bash
 ./clawie setup
@@ -89,6 +112,44 @@ A gamified, real-time pixel-art dashboard showing active agent instances and sta
 ```bash
 ./clawie
 ```
+
+By default, the launcher starts Clawie in your macOS home folder so the coding
+agent can work across your Mac instead of being confined to the Clawie source
+repository. Set `CLAWIE_WORKSPACE=/path/to/project` to start in a narrower
+folder. Clawie shows the exact starting folder and asks for Mac-wide access
+before the interactive session starts. Only `y` or `yes` continues; declining,
+pressing Enter, or closing the prompt exits without starting the coding runtime.
+macOS privacy protections still apply.
+
+In an interactive terminal, Clawie opens a full-screen session with a right-hand
+panel for the workspace, MCP servers, session time, token use, and estimated
+cost at the current model's rates. Click **Open commands** to browse commands,
+use the mouse wheel to scroll the conversation, click within a single-line
+prompt to move the cursor, and click **Theme** or the model to change them.
+Use **+** or Alt+N to open another tab;
+each tab runs an independent session. Once you approve a folder, new tabs for
+that same folder reuse the approval while Clawie stays open. A tab is
+named from its first message; empty tabs are named Clawie 1, Clawie 2, and so on.
+Click × to close an idle tab; clear any draft first. While a task is running,
+click **+ New task** or press Alt+T to enter another prompt. Choose to queue it
+in the same session or start a separate session in an isolated Git worktree.
+The worktree starts from committed `HEAD`; uncommitted changes are not copied,
+and its branch is not merged automatically. A different worktree requires its
+own folder approval. Queued prompts remain in memory while Clawie is open.
+
+The panel hides when the terminal is narrower than 84 columns; compact toolbar
+buttons remain available when space permits. Set `CLAWIE_NO_TUI=1` to use the
+original scrolling interface.
+
+When launched from an interactive terminal, `./clawie` also checks its configured
+GitHub remote for newer commits. If an update is available, Clawie shows a short
+commit summary and asks before applying it. If accepted, Clawie builds the new
+version in a temporary checkout before installing it. Declining or a failed
+build starts the existing executable. Updates require a clean checkout and a
+fast-forwardable branch, preserving local changes. If there is no existing
+executable, the launcher builds the current checkout first.
+Set `CLAWIE_SKIP_UPDATE_CHECK=1` to start without checking, or
+`CLAWIE_UPDATE_REMOTE=name` to check a remote other than `origin`.
 
 3. Work in these folders depending on focus:
 
@@ -181,11 +242,11 @@ To ensure that CLI runtime command/tool updates inside `rust-clawie` are mirrore
 ## Product Naming
 
 - `Clawie`: product name
-- `ShrimpAI`: parent brand
+- `Jame`: parent brand
 - `Jameclaw`: legacy/origin naming context
 
 ## Why This Package Exists
 
 Earlier working copies were split across multiple local folders. This package keeps everything in one Git-ready structure so onboarding, development, and sharing are simpler.
 
-<img src="./ShrimpAIR.png" alt="ShrimpAI mascot" width="260" />
+<img src="./ShrimpAIR.png" alt="Jame mascot" width="260" />

@@ -529,6 +529,15 @@ impl McpServerManager {
         self.servers.keys().cloned().collect()
     }
 
+    /// Return initialized servers whose child processes are still running.
+    pub fn connected_server_names(&mut self) -> Vec<String> {
+        self.servers.iter_mut().filter_map(|(name, server)| {
+            let process = server.process.as_mut()?;
+            (server.initialized && matches!(process.child.try_wait(), Ok(None)))
+                .then(|| name.clone())
+        }).collect()
+    }
+
     pub async fn discover_tools(&mut self) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
         let mut discovered_tools = Vec::new();

@@ -181,7 +181,12 @@ impl ProviderClient {
             model,
             selection,
             ProviderConnectionOptions {
-                base_url: metadata.map(|metadata| metadata.default_base_url.to_string()),
+                base_url: metadata.map(|metadata| {
+                    std::env::var(metadata.base_url_env)
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| metadata.default_base_url.to_string())
+                }),
                 anthropic_auth,
                 credential_provider,
                 credential_env_vars,

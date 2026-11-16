@@ -1010,7 +1010,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "AskUserQuestion",
-            description: "Ask the user a question and wait for their response.",
+            description: "Ask one focused clarification question when essential information is missing. Offer 2-4 concise, mutually distinct suggested answers whenever possible; the user can select one or type a custom answer.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1591,46 +1591,124 @@ fn maybe_enforce_permission_check(
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_ask_user_question(input: AskUserQuestionInput) -> Result<String, String> {
-    use std::io::{self, BufRead, Write};
+    use crossterm::{
+        cursor::{MoveToColumn, MoveUp},
+        event::{read, Event, KeyCode, KeyEventKind},
+        execute,
+        terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType},
+    };
+    use std::io::{self, BufRead, IsTerminal, Write};
 
-    // Display the question to the user via stdout
-    let stdout = io::stdout();
-    let stdin = io::stdin();
-    let mut out = stdout.lock();
-
-    writeln!(out, "\n[Question] {}", input.question).map_err(|e| e.to_string())?;
-
-    if let Some(ref options) = input.options {
-        for (i, option) in options.iter().enumerate() {
-            writeln!(out, "  {}. {}", i + 1, option).map_err(|e| e.to_string())?;
-        }
-        write!(out, "Enter choice (1-{}): ", options.len()).map_err(|e| e.to_string())?;
-    } else {
-        write!(out, "Your answer: ").map_err(|e| e.to_string())?;
+    let options = input.options.unwrap_or_default();
+    if std::env::var_os("CLAWIE_CLARIFICATION_MODE").is_some() {
+        let payload = json!({
+            "question": input.question,
+            "options": options,
+            "allow_custom": true,
+        });
+        eprintln!("CLAWIE_CLARIFICATION:{payload}");
+        return to_pretty_json(json!({
+            "question": payload["question"],
+            "options": payload["options"],
+            "status": "pending_user_answer"
+        }));
     }
-    out.flush().map_err(|e| e.to_string())?;
 
-    // Read user response from stdin
-    let mut response = String::new();
-    stdin
-        .lock()
-        .read_line(&mut response)
-        .map_err(|e| e.to_string())?;
-    let response = response.trim().to_string();
-
-    // If options were provided, resolve the numeric choice
-    let answer = if let Some(ref options) = input.options {
-        if let Ok(idx) = response.parse::<usize>() {
-            if idx >= 1 && idx <= options.len() {
-                options[idx - 1].clone()
-            } else {
-                response.clone()
+    let mut stdout = io::stdout();
+    let stdin = io::stdin();
+    let answer = if stdout.is_terminal() && stdin.is_terminal() && !options.is_empty() {
+        let mut choices = options.clone();
+        choices.push("Type my own answer…".to_string());
+        let mut selected = 0usize;
+        let rows = choices.len() + 5;
+        writeln!(stdout).map_err(|error| error.to_string())?;
+        enable_raw_mode().map_err(|error| error.to_string())?;
+        let selection = (|| -> Result<usize, String> {
+            loop {
+                execute!(stdout, MoveToColumn(0), Clear(ClearType::FromCursorDown))
+                    .map_err(|error| error.to_string())?;
+                writeln!(
+                    stdout,
+                    "\x1b[38;5;203m  ╭─ CLAWIE NEEDS YOUR INPUT ─────────────────────────╮\x1b[0m"
+                )
+                .map_err(|error| error.to_string())?;
+                writeln!(stdout, "  │ \x1b[1m{}\x1b[0m", input.question)
+                    .map_err(|error| error.to_string())?;
+                writeln!(stdout, "  │").map_err(|error| error.to_string())?;
+                for (index, choice) in choices.iter().enumerate() {
+                    if index == selected {
+                        writeln!(stdout, "\x1b[38;5;203m  │  ▸ [ {} ]\x1b[0m", choice)
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        writeln!(stdout, "  │    [ {} ]", choice)
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                writeln!(
+                    stdout,
+                    "\x1b[38;5;203m  ╰─ ↑↓ choose · Enter confirm ───────────────────────╯\x1b[0m"
+                )
+                .map_err(|error| error.to_string())?;
+                stdout.flush().map_err(|error| error.to_string())?;
+                if let Event::Key(key) = read().map_err(|error| error.to_string())? {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Up => {
+                            selected = selected.checked_sub(1).unwrap_or(choices.len() - 1)
+                        }
+                        KeyCode::Down => selected = (selected + 1) % choices.len(),
+                        KeyCode::Enter => return Ok(selected),
+                        KeyCode::Char(value) if value.is_ascii_digit() => {
+                            if let Some(index) = value.to_digit(10).map(|value| value as usize) {
+                                if index > 0 && index <= choices.len() {
+                                    return Ok(index - 1);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                execute!(stdout, MoveUp((rows.saturating_sub(1)) as u16))
+                    .map_err(|error| error.to_string())?;
             }
+        })();
+        disable_raw_mode().map_err(|error| error.to_string())?;
+        execute!(stdout, MoveToColumn(0), Clear(ClearType::FromCursorDown))
+            .map_err(|error| error.to_string())?;
+        let selected = selection?;
+        if selected < options.len() {
+            options[selected].clone()
         } else {
-            response.clone()
+            write!(stdout, "  Your answer: ").map_err(|error| error.to_string())?;
+            stdout.flush().map_err(|error| error.to_string())?;
+            let mut response = String::new();
+            stdin
+                .lock()
+                .read_line(&mut response)
+                .map_err(|error| error.to_string())?;
+            response.trim().to_string()
         }
     } else {
-        response.clone()
+        writeln!(stdout, "\n[Question] {}", input.question).map_err(|error| error.to_string())?;
+        for (index, option) in options.iter().enumerate() {
+            writeln!(stdout, "  {}. {}", index + 1, option).map_err(|error| error.to_string())?;
+        }
+        write!(stdout, "Your answer: ").map_err(|error| error.to_string())?;
+        stdout.flush().map_err(|error| error.to_string())?;
+        let mut response = String::new();
+        stdin
+            .lock()
+            .read_line(&mut response)
+            .map_err(|error| error.to_string())?;
+        let response = response.trim().to_string();
+        response
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| options.get(index.saturating_sub(1)))
+            .cloned()
+            .unwrap_or(response)
     };
 
     to_pretty_json(json!({
@@ -6002,9 +6080,10 @@ mod tests {
         ensure_default_markdown_agents, execute_agent_with_spawn,
         execute_agent_workflow_with_spawn, execute_subagent_with_spawn, execute_tool,
         final_assistant_text, mvp_tool_specs, permission_mode_from_plugin,
-        persist_agent_terminal_state, push_output_block, resolve_markdown_agent, run_task_packet,
-        AgentInput, AgentJob, AgentWorkflowInput, AgentWorkflowTaskInput, GlobalToolRegistry,
-        LaneEventName, LaneFailureClass, SubagentInput, SubagentToolExecutor,
+        persist_agent_terminal_state, push_output_block, resolve_markdown_agent,
+        run_ask_user_question, run_task_packet, AgentInput, AgentJob, AgentWorkflowInput,
+        AgentWorkflowTaskInput, AskUserQuestionInput, GlobalToolRegistry, LaneEventName,
+        LaneFailureClass, SubagentInput, SubagentToolExecutor,
     };
     use api::OutputContentBlock;
     use runtime::{
@@ -6024,6 +6103,27 @@ mod tests {
             .expect("time")
             .as_nanos();
         std::env::temp_dir().join(format!("clawd-tools-{unique}-{name}"))
+    }
+
+    #[test]
+    fn ask_user_question_returns_pending_payload_for_webui() {
+        let _guard = env_lock().lock().unwrap_or_else(|error| error.into_inner());
+        let original = std::env::var_os("CLAWIE_CLARIFICATION_MODE");
+        std::env::set_var("CLAWIE_CLARIFICATION_MODE", "web");
+
+        let result = run_ask_user_question(AskUserQuestionInput {
+            question: "Which target?".to_string(),
+            options: Some(vec!["Web".to_string(), "Terminal".to_string()]),
+        })
+        .expect("web clarification should not block on stdin");
+        let payload: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+
+        assert_eq!(payload["status"], "pending_user_answer");
+        assert_eq!(payload["options"][0], "Web");
+        match original {
+            Some(value) => std::env::set_var("CLAWIE_CLARIFICATION_MODE", value),
+            None => std::env::remove_var("CLAWIE_CLARIFICATION_MODE"),
+        }
     }
 
     fn run_git(cwd: &Path, args: &[&str]) {

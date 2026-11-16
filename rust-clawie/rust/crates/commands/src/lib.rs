@@ -75,7 +75,9 @@ pub enum SlashCommand {
         target: Option<String>,
     },
     DebugToolCall,
-    Providers,
+    Providers {
+        provider: Option<String>,
+    },
     Model {
         model: Option<String>,
     },
@@ -317,10 +319,9 @@ pub fn validate_slash_command_input(
             validate_no_args(command, &args)?;
             SlashCommand::DebugToolCall
         }
-        "providers" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Providers
-        }
+        "providers" => SlashCommand::Providers {
+            provider: optional_single_arg(command, &args, "[provider]")?,
+        },
         "model" => SlashCommand::Model {
             model: optional_single_arg(command, &args, "[model]")?,
         },
@@ -657,15 +658,15 @@ fn parse_config_section(args: &[&str]) -> Result<Option<String>, SlashCommandPar
 }
 
 fn parse_theme_name(args: &[&str]) -> Result<Option<String>, SlashCommandParseError> {
-    let theme = optional_single_arg("theme", args, "[clawie1|chrome|classic]")?;
+    let theme = optional_single_arg("theme", args, "[clawie1|chrome|classic|clawie-red|ocean|mint|lavender]")?;
     if let Some(theme) = theme {
-        if matches!(theme.as_str(), "clawie1" | "emoji" | "chrome" | "classic") {
+        if matches!(theme.as_str(), "clawie1" | "emoji" | "chrome" | "classic" | "clawie-red" | "clawie red" | "ocean" | "mint" | "lavender") {
             return Ok(Some(theme));
         }
         return Err(command_error(
-            &format!("Unsupported /theme design '{theme}'. Use clawie1, chrome, or classic."),
+            &format!("Unsupported /theme design '{theme}'. Use clawie1, chrome, classic, clawie-red, ocean, mint, or lavender."),
             "theme",
-            "/theme [clawie1|chrome|classic]",
+            "/theme [clawie1|chrome|classic|clawie-red|ocean|mint|lavender]",
         ));
     }
 
@@ -727,6 +728,11 @@ fn parse_mcp_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseErr
             target: None,
         }),
         ["list", ..] => Err(usage_error("mcp list", "")),
+        ["connect", target] => Ok(SlashCommand::Mcp {
+            action: Some("connect".to_string()),
+            target: Some((*target).to_string()),
+        }),
+        ["connect", ..] => Err(usage_error("mcp connect", "<filesystem|memory>")),
         ["show"] => Err(usage_error("mcp show", "<server>")),
         ["show", target] => Ok(SlashCommand::Mcp {
             action: Some("show".to_string()),
@@ -1064,6 +1070,13 @@ pub fn suggest_slash_commands(input: &str, limit: usize) -> Vec<String> {
 
 #[must_use]
 pub fn render_slash_command_help() -> String {
+    render_slash_command_help_filtered(|_| true)
+}
+
+#[must_use]
+pub fn render_slash_command_help_filtered(
+    mut include: impl FnMut(&SlashCommandSpec) -> bool,
+) -> String {
     let mut lines = vec![
         "Slash commands".to_string(),
         "  Start here        /status, /diff, /agents, /skills, /commit".to_string(),
@@ -1077,6 +1090,8 @@ pub fn render_slash_command_help() -> String {
         "Discovery & debugging",
         "Analysis & automation",
         "Appearance & input",
+        "Communication & control",
+        "Other",
     ];
 
     for category in categories {
@@ -1084,6 +1099,7 @@ pub fn render_slash_command_help() -> String {
         for spec in slash_command_specs()
             .iter()
             .filter(|spec| slash_command_category(spec.name) == category)
+            .filter(|spec| include(spec))
         {
             lines.push(format_slash_command_help_line(spec));
         }
@@ -1322,6 +1338,49 @@ pub fn handle_agents_slash_command(args: Option<&str>, cwd: &Path) -> std::io::R
     }
 }
 
+fn configure_suggested_mcp(loader: &ConfigLoader, cwd: &Path, name: &str) -> Result<String, runtime::ConfigError> {
+    if loader.load()?.mcp().get(name).is_some() {
+        return Ok(format!("MCP server '{name}' is already configured. Use /mcp show {name} to inspect it."));
+    }
+    let path = cwd.join(".claw").join("settings.local.json");
+    let mut settings: serde_json::Value = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| runtime::ConfigError::Parse(format!("{}: {error}", path.display())))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error.into()),
+    };
+    let root = settings.as_object_mut().ok_or_else(|| runtime::ConfigError::Parse(format!("{} must contain a JSON object", path.display())))?;
+    let servers = root.entry("mcpServers").or_insert_with(|| serde_json::json!({})).as_object_mut()
+        .ok_or_else(|| runtime::ConfigError::Parse("mcpServers must be an object".to_string()))?;
+    let package = format!("@modelcontextprotocol/server-{name}");
+    let mut args = vec!["-y".to_string(), package];
+    if name == "filesystem" { args.push(cwd.to_string_lossy().into_owned()); }
+    let mut server = serde_json::json!({"command": "npx", "args": args});
+    if name == "memory" {
+        server["env"] = serde_json::json!({"MEMORY_FILE_PATH": cwd.join(".claw").join("mcp-memory.jsonl").to_string_lossy()});
+    }
+    servers.insert(name.to_string(), server);
+    fs::create_dir_all(path.parent().expect("settings parent"))?;
+    let bytes = serde_json::to_vec_pretty(&settings).map_err(|error| runtime::ConfigError::Parse(error.to_string()))?;
+    let temporary = path.with_file_name(format!("settings.local.{}.{}.tmp", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        fs::rename(&temporary, &path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temporary); }
+    result?;
+    Ok(format!("Configured {name} for this workspace in {}. Open a new Clawie session to start it; Node.js 24+ and npx are required, and npx may download the server. The sidebar shows it only after connection. Codex CLI uses its own MCP configuration.", path.display()))
+}
+
 pub fn handle_mcp_slash_command(
     args: Option<&str>,
     cwd: &Path,
@@ -1378,6 +1437,10 @@ fn render_mcp_report_for(
     args: Option<&str>,
 ) -> Result<String, runtime::ConfigError> {
     match normalize_optional_args(args) {
+        Some("connect filesystem" | "connect memory") => {
+            let name = args.unwrap_or_default().trim().trim_start_matches("connect ");
+            configure_suggested_mcp(loader, cwd, name)
+        }
         None | Some("list") => {
             let runtime_config = loader.load()?;
             Ok(render_mcp_summary_report(
@@ -2397,6 +2460,7 @@ fn render_mcp_usage(unexpected: Option<&str>) -> String {
         "MCP".to_string(),
         "  Usage            /mcp [list|show <server>|help]".to_string(),
         "  Direct CLI       claw mcp [list|show <server>|help]".to_string(),
+        "  Suggestions      /mcp connect filesystem · /mcp connect memory".to_string(),
         "  Sources          .claw/settings.json, .claw/settings.local.json".to_string(),
     ];
     if let Some(args) = unexpected {
@@ -2527,7 +2591,7 @@ pub fn handle_slash_command(
         | SlashCommand::Ultraplan { .. }
         | SlashCommand::Teleport { .. }
         | SlashCommand::DebugToolCall
-        | SlashCommand::Providers
+        | SlashCommand::Providers { .. }
         | SlashCommand::Sandbox
         | SlashCommand::Model { .. }
         | SlashCommand::Permissions { .. }
@@ -2609,6 +2673,13 @@ pub fn handle_slash_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_theme_commands_are_accepted() {
+        for name in ["ocean", "mint", "lavender"] {
+            assert_eq!(super::SlashCommand::parse(&format!("/theme {name}")),
+                Ok(Some(super::SlashCommand::Theme { name: Some(name.to_string()) })));
+        }
+    }
     use super::{
         handle_plugins_slash_command, handle_slash_command, load_agents_from_roots,
         load_skills_from_roots, render_agents_report, render_plugins_report, render_skills_report,
@@ -2781,7 +2852,7 @@ mod tests {
         );
         assert_eq!(
             SlashCommand::parse("/providers"),
-            Ok(Some(SlashCommand::Providers))
+            Ok(Some(SlashCommand::Providers { provider: None }))
         );
         assert_eq!(
             SlashCommand::parse("/model claude-opus"),
@@ -3110,7 +3181,7 @@ mod tests {
         assert!(help.contains("/skills [list|install <path>|add <name> :: <instructions>|help]"));
         assert!(help.contains("/lean [lite|full|ultra|off]"));
         assert!(help.contains("/lean-review"));
-        assert_eq!(slash_command_specs().len(), 153);
+        assert_eq!(slash_command_specs().len(), 154);
         assert!(resume_supported_slash_commands().len() >= 42);
     }
 
@@ -3433,6 +3504,29 @@ mod tests {
         assert!(skills_unexpected.contains("Unexpected       show help"));
 
         let _ = fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn mcp_suggestions_preserve_settings_and_existing_servers() {
+        let workspace = temp_dir("mcp-suggestions");
+        let home = temp_dir("mcp-suggestions-home");
+        let loader = runtime::ConfigLoader::new(&workspace, &home);
+        let path = workspace.join(".claw/settings.local.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"model":"example","mcpServers":{"other":{"command":"existing"}}}"#).unwrap();
+        let message = super::configure_suggested_mcp(&loader, &workspace, "filesystem").unwrap();
+        assert!(message.contains("Open a new Clawie session"));
+        let settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(settings["model"], "example");
+        assert_eq!(settings["mcpServers"]["other"]["command"], "existing");
+        assert_eq!(settings["mcpServers"]["filesystem"]["args"][2], workspace.to_string_lossy().as_ref());
+        let original = fs::read(&path).unwrap();
+        assert!(super::configure_suggested_mcp(&loader, &workspace, "filesystem").unwrap().contains("already configured"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        super::configure_suggested_mcp(&loader, &workspace, "memory").unwrap();
+        assert!(loader.load().unwrap().mcp().get("memory").is_some());
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
