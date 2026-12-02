@@ -261,7 +261,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 let (url, output_dir) = webui::launch_detached()?;
-                println!("Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         C · Open Web UI / Stop Web Console", output_dir.display());
+                println!("Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         Shrimp · Open Web UI / Stop Web Console", output_dir.display());
             }
         }
         CliAction::Repl {
@@ -2852,11 +2852,12 @@ fn confirm_workspace_access() -> io::Result<bool> {
     }
 
     let mut stdout = io::stdout();
-    animate_phantom_square_separator(&mut stdout, 22, 8, Duration::from_millis(24))?;
-    writeln!(stdout, "{}", format_workspace_access_card(&workspace))?;
+    let theme = active_terminal_theme();
+    writeln!(stdout, "{}", format_workspace_access_card(&workspace, theme))?;
+    let accent = workspace_access_accent(theme);
     write!(
         stdout,
-        "  \x1b[38;5;208m◆\x1b[0m  Allow Clawie to continue?  \x1b[1;38;5;255m[y] YES\x1b[0m    \x1b[2m[N] CLOSE\x1b[0m  \x1b[38;5;208m›\x1b[0m "
+        "  {accent}◆\x1b[0m  Allow Clawie to continue?  \x1b[1m[y] YES\x1b[0m    \x1b[2m[N] CLOSE\x1b[0m  {accent}›\x1b[0m "
     )?;
     stdout.flush()?;
 
@@ -2881,12 +2882,24 @@ fn clear_workspace_access_screen(stdout: &mut impl Write) -> io::Result<()> {
     stdout.flush()
 }
 
-fn format_workspace_access_card(workspace: &Path) -> String {
-    let rail = "\x1b[38;5;208m┃\x1b[0m";
-    let accent = phantom_square_bar(8);
+fn workspace_access_accent(theme: TerminalTheme) -> &'static str {
+    match theme {
+        TerminalTheme::Chrome => "\x1b[38;5;250m",
+        TerminalTheme::ClawieRed => "\x1b[38;5;203m",
+        TerminalTheme::Ocean => "\x1b[38;5;75m",
+        TerminalTheme::Mint => "\x1b[38;5;114m",
+        TerminalTheme::Lavender => "\x1b[38;5;141m",
+        _ => "\x1b[38;5;208m",
+    }
+}
+
+fn format_workspace_access_card(workspace: &Path, theme: TerminalTheme) -> String {
+    let color = workspace_access_accent(theme);
+    let rail = format!("{color}┃\x1b[0m");
+    let accent = format!("{color}░▒░░▒░░▒\x1b[0m");
     format!(
-        "\n  {accent}  \x1b[1;38;5;255mCLAWIE · MAC ACCESS\x1b[0m  {accent}\n\n  {rail}  \x1b[1;38;5;255mSTARTING FOLDER\x1b[0m\n  {rail}  {}\n  {rail}\n  {rail}  \x1b[1;38;5;255mACCESS\x1b[0m  work with files and tools across this Mac\n  {rail}  \x1b[1;38;5;255mSESSION\x1b[0m  approval applies until Clawie closes\n  {rail}  \x1b[1;38;5;255mSYSTEM\x1b[0m  macOS privacy protections still apply\n  {rail}\n  \x1b[38;5;208m  ╰─\x1b[0m  Nothing starts until you approve.\n",
-        workspace.display().to_string().bold().white(),
+        "\n  {accent}  \x1b[1mCLAWIE · MAC ACCESS\x1b[0m  {accent}\n\n  {rail}  \x1b[1mSTARTING FOLDER\x1b[0m\n  {rail}  {}\n  {rail}\n  {rail}  \x1b[1mACCESS\x1b[0m  work with files and tools across this Mac\n  {rail}  \x1b[1mSESSION\x1b[0m  approval applies until Clawie closes\n  {rail}  \x1b[1mSYSTEM\x1b[0m  macOS privacy protections still apply\n  {rail}\n  {color}  ╰─\x1b[0m  Nothing starts until you approve.\n",
+        workspace.display(),
     )
 }
 
@@ -2899,6 +2912,7 @@ struct SessionHandle {
 #[derive(Debug, Clone)]
 struct ManagedSessionSummary {
     id: String,
+    title: Option<String>,
     path: PathBuf,
     modified_epoch_millis: u128,
     message_count: usize,
@@ -4352,7 +4366,7 @@ impl LiveCli {
             SlashCommand::WebUi => {
                 let (url, output_dir) = webui::launch_detached()?;
                 println!(
-                    "Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         C · Open Web UI / Stop Web Console",
+                    "Web UI opened\n  URL              {url}\n  Saved files      {}\n  Menu bar         Shrimp · Open Web UI / Stop Web Console",
                     output_dir.display()
                 );
                 false
@@ -5085,6 +5099,18 @@ impl LiveCli {
                 let session = Session::load_from_path(&handle.path)?;
                 let message_count = session.messages.len();
                 let session_id = session.session_id.clone();
+                let transcript = session.messages.iter().filter_map(|message| {
+                    let speaker = match message.role {
+                        MessageRole::User => "You",
+                        MessageRole::Assistant => "Clawie",
+                        _ => return None,
+                    };
+                    let text = message.blocks.iter().filter_map(|block| match block {
+                        ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                        _ => None,
+                    }).collect::<Vec<_>>().join("\n");
+                    if text.is_empty() { None } else { Some(format!("  {speaker}\n{text}")) }
+                }).collect::<Vec<_>>().join("\n\n");
                 let runtime = build_runtime(
                     session,
                     &handle.id,
@@ -5107,6 +5133,7 @@ impl LiveCli {
                     self.session.path.display(),
                     message_count,
                 );
+                if !transcript.is_empty() { println!("\n{transcript}\n"); }
                 Ok(true)
             }
             Some("fork") => {
@@ -5439,7 +5466,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis())
             .unwrap_or_default();
-        let (id, message_count, parent_session_id, branch_name) =
+        let (id, title, message_count, parent_session_id, branch_name) =
             match Session::load_from_path(&path) {
                 Ok(session) => {
                     let parent_session_id = session
@@ -5451,7 +5478,8 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
                         .as_ref()
                         .and_then(|fork| fork.branch_name.clone());
                     (
-                        session.session_id,
+                        session.session_id.clone(),
+                        session_tab_title(&session, None),
                         session.messages.len(),
                         parent_session_id,
                         branch_name,
@@ -5462,6 +5490,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
                         .and_then(|value| value.to_str())
                         .unwrap_or("unknown")
                         .to_string(),
+                    None,
                     0,
                     None,
                     None,
@@ -5469,6 +5498,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             };
         sessions.push(ManagedSessionSummary {
             id,
+            title,
             path,
             modified_epoch_millis,
             message_count,
@@ -9357,10 +9387,10 @@ mod tests {
 
     #[test]
     fn workspace_access_card_uses_clawie_red_visual_language() {
-        let rendered = super::format_workspace_access_card(Path::new("/tmp/clawie-project"));
+        let rendered = super::format_workspace_access_card(Path::new("/tmp/clawie-project"), super::TerminalTheme::ClawieRed);
         let plain = strip_test_ansi(&rendered);
 
-        assert!(rendered.contains("\x1b[31m"));
+        assert!(rendered.contains("\x1b[38;5;203m"));
         assert!(plain.contains("CLAWIE · MAC ACCESS"));
         assert!(plain.contains("/tmp/clawie-project"));
         assert!(plain.contains("ACCESS"));

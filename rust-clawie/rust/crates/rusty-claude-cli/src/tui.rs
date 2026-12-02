@@ -119,6 +119,49 @@ fn clipped_tail(s: &str, width: usize) -> String {
     format!("…{}", chars.into_iter().collect::<String>())
 }
 
+fn at_prompt_start(screen: &vt100::Screen, width: u16) -> bool {
+    let (row, col) = screen.cursor_position();
+    col == UnicodeWidthStr::width(crate::input::prompt_prefix()) as u16
+        && screen.rows(0, width).nth(row as usize)
+            .is_some_and(|line| line.starts_with(crate::input::prompt_prefix()))
+}
+
+struct SessionHistory {
+    sessions: Vec<crate::ManagedSessionSummary>,
+    selected: usize,
+    error: Option<String>,
+}
+
+fn draw_session_history(history: &SessionHistory, width: u16, height: u16, theme: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    let accent = match theme {
+        "chrome" => 250, "clawie-red" => 203, "ocean" => 75,
+        "mint" => 114, "lavender" => 141, _ => 208,
+    };
+    execute!(out, Hide, Clear(ClearType::All), MoveTo(0, 0))?;
+    write!(out, "\x1b[1;38;5;{accent}m{}\x1b[0m", clipped("  Session history", width as usize))?;
+    if height > 1 {
+        execute!(out, MoveTo(0, 1))?;
+        write!(out, "\x1b[2m{}\x1b[0m", clipped("  ↑/↓ browse · Enter open · Esc or → return", width as usize))?;
+    }
+    let available = height.saturating_sub(3) as usize;
+    let start = history.selected.saturating_add(1).saturating_sub(available);
+    if let Some(error) = &history.error {
+        if height > 3 { execute!(out, MoveTo(0, 3))?; write!(out, "{}", clipped(error, width as usize))?; }
+    } else if history.sessions.is_empty() {
+        if height > 3 { execute!(out, MoveTo(0, 3))?; write!(out, "  No saved sessions yet.")?; }
+    } else {
+        for (offset, session) in history.sessions.iter().skip(start).take(available).enumerate() {
+            execute!(out, MoveTo(0, 3 + offset as u16))?;
+            let selected = start + offset == history.selected;
+            let line = format!("  {}  {}  ·  {} messages  ·  {}", if selected { "›" } else { " " }, session.title.as_deref().unwrap_or("New session"), session.message_count, session.id);
+            if selected { write!(out, "\x1b[1;38;5;{accent}m")?; }
+            write!(out, "{}\x1b[0m", clipped(&line, width as usize))?;
+        }
+    }
+    out.flush()
+}
+
 /// Move within a visible single-line prompt. Complex grapheme clusters are
 /// left to keyboard editing rather than guessing at terminal cell boundaries.
 fn input_click_steps(screen: &vt100::Screen, width: u16, column: u16, row: u16) -> Option<Vec<u8>> {
@@ -408,7 +451,7 @@ fn draw(
             .as_u64()
             .map_or_else(|| "—".to_string(), |v| v.to_string());
         let mut lines = vec![
-            "{;;}".to_string(),
+            String::new(),
             "[ ≡  Commands ]".into(),
             format!(
                 "[ ◇  Theme: {} ]",
@@ -444,6 +487,7 @@ fn draw(
             "  Model".into(),
             format!("  [ {} ]", clipped(model, side.saturating_sub(9) as usize)),
             "  Click a file path to reveal".into(),
+            "  ← at prompt: history".into(),
         ];
         lines.extend(connected_mcp_sidebar_lines(status));
         for y in 0..height {
@@ -621,6 +665,7 @@ impl Tab {
             env::temp_dir().join(format!("clawie-tui-{}-{id}.json", std::process::id()));
         let queue_path =
             env::temp_dir().join(format!("clawie-tui-{}-{id}.queue", std::process::id()));
+        let switch_path = queue_path.with_extension("switch");
         // A previous crash may have left files behind when a PID is reused.
         // Never treat stale status as approval for this new session.
         for path in [
@@ -628,6 +673,7 @@ impl Tab {
             &status_path.with_extension("tmp"),
             &queue_path,
             &queue_path.with_extension("pending"),
+            &switch_path,
         ] {
             match fs::remove_file(path) {
                 Ok(()) => {}
@@ -646,6 +692,7 @@ impl Tab {
             cmd.env("CLAWIE_TUI_APPROVED_FOLDER", &workspace);
         }
         cmd.env("CLAWIE_TUI_QUEUE", &queue_path);
+        cmd.env("CLAWIE_TUI_SWITCH", &switch_path);
         cmd.args(env::args_os().skip(1));
         cmd.env("CLAWIE_TUI_CHILD", "1");
         cmd.env("CLAWIE_TUI_STATUS", &status_path);
@@ -778,6 +825,7 @@ impl Drop for Tab {
         let _ = fs::remove_file(&self.status_path);
         let _ = fs::remove_file(&self.queue_path);
         let _ = fs::remove_file(self.queue_path.with_extension("pending"));
+        let _ = fs::remove_file(self.queue_path.with_extension("switch"));
     }
 }
 
@@ -821,6 +869,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut drawn_second = u64::MAX;
     let mut dirty = true;
     let mut new_task: Option<NewTask> = None;
+    let mut history: Option<SessionHistory> = None;
     let mut approved_folders = BTreeSet::new();
     loop {
         for tab in &mut tabs {
@@ -886,6 +935,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(task) = &new_task {
                 draw_new_task(task, width + side, height + 1)?;
             }
+            if let Some(history) = &history {
+                draw_session_history(history, width + side, height + 1, tab.status["theme"].as_str().unwrap_or("clawie1"))?;
+            }
             drawn_second = tabs[active].started.elapsed().as_secs();
             dirty = false;
         }
@@ -917,6 +969,34 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             other => other,
         };
         match event {
+            Event::Key(key) if history.is_some() && (key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat) => {
+                let view = history.as_mut().expect("history is open");
+                match key.code {
+                    KeyCode::Esc | KeyCode::Right => history = None,
+                    KeyCode::Up => view.selected = view.selected.saturating_sub(1),
+                    KeyCode::Down => view.selected = (view.selected + 1).min(view.sessions.len().saturating_sub(1)),
+                    KeyCode::Home => view.selected = 0,
+                    KeyCode::End => view.selected = view.sessions.len().saturating_sub(1),
+                    KeyCode::Enter => {
+                        if let Some(session) = view.sessions.get(view.selected) {
+                            let id = &session.id;
+                            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                                let tab = &mut tabs[active];
+                                let path = tab.queue_path.with_extension("switch");
+                                match fs::write(&path, id).and_then(|_| tab.writer.write_all(b"\x1b[17~")).and_then(|_| tab.writer.flush()) {
+                                    Ok(()) => history = None,
+                                    Err(error) => view.error = Some(format!("  Could not open session: {error}")),
+                                }
+                            } else {
+                                view.error = Some("  This session has an invalid identifier.".into());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                dirty = true;
+            }
+            Event::Mouse(_) | Event::Paste(_) if history.is_some() => {}
             Event::Key(key)
                 if new_task.is_some()
                     && (key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat) =>
@@ -1013,6 +1093,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     tab.resize(width, height)?;
                 }
                 execute!(io::stdout(), Clear(ClearType::All))?;
+                dirty = true;
+            }
+            Event::Key(key)
+                if (key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat)
+                    && key.code == KeyCode::Left && key.modifiers == KeyModifiers::NONE
+                    && tabs[active].status["idle"].as_bool() == Some(true)
+                    && at_prompt_start(tabs[active].parser.screen(), width) =>
+            {
+                history = Some(match crate::list_managed_sessions() {
+                    Ok(sessions) => SessionHistory { sessions, selected: 0, error: None },
+                    Err(error) => SessionHistory { sessions: Vec::new(), selected: 0, error: Some(format!("  Could not load sessions: {error}")) },
+                });
                 dirty = true;
             }
             Event::Key(key)
@@ -1259,6 +1351,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_shortcut_only_at_prompt_start() {
+        let mut parser = vt100::Parser::new(4, 80, 0);
+        parser.process(b"clawie \xe2\x80\xba ");
+        assert!(super::at_prompt_start(parser.screen(), 80));
+        parser.process(b"hello");
+        assert!(!super::at_prompt_start(parser.screen(), 80));
+        parser.process(b"\x1b[1Gnot a prompt");
+        assert!(!super::at_prompt_start(parser.screen(), 80));
+    }
     use super::header_layout;
     #[test]
     fn clicking_an_existing_path_resolves_it_in_the_workspace() {

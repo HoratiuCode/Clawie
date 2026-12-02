@@ -549,7 +549,7 @@ pub fn announce_daemon(url: &str, output_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Keeps the Web UI process available from the macOS menu bar ("C" status item).
+/// Keeps the Web UI process available from the macOS menu bar.
 ///
 /// Menu actions:
 /// - **Open Web UI** — re-open the local console in the default browser
@@ -562,11 +562,11 @@ pub fn keep_alive_in_menu_bar(url: &str) {
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Sel};
-    use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar,
+        NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
     };
-    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 
     static WEBUI_URL: OnceLock<String> = OnceLock::new();
     let _ = WEBUI_URL.set(url.to_string());
@@ -655,7 +655,12 @@ pub fn keep_alive_in_menu_bar(url: &str) {
     let button = status_item
         .button(mtm)
         .expect("status-bar item has a button");
-    button.setTitle(&NSString::from_str("C"));
+    let mascot_data = NSData::with_bytes(include_bytes!("../../../../../clawie-pixel-shrimp.png"));
+    if let Some(mascot) = NSImage::initWithData(NSImage::alloc(), &mascot_data) {
+        mascot.setSize(NSSize::new(20.0, 16.4));
+        mascot.setTemplate(true);
+        button.setImage(Some(&mascot));
+    }
     button.setToolTip(Some(&NSString::from_str(
         "Clawie Web Console — click for Open / Stop",
     )));

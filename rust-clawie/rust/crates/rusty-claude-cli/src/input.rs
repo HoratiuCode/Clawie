@@ -43,6 +43,7 @@ struct SlashMenuItem {
 
 static SLASH_MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUEUED_PROMPT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SESSION_SWITCH_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLOSE_TAB_REQUESTED: AtomicBool = AtomicBool::new(false);
 static MODEL_MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
 static THEME_MENU_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -187,12 +188,15 @@ impl Highlighter for SlashCommandHelper {
     }
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
         self.set_current_line(line);
-        Cow::Borrowed(line)
+        // Keep the terminal's foreground/background colors so this works with
+        // both light and dark terminal themes, but make the user's text stand
+        // out from the dim completion hint beside it.
+        Cow::Owned(format!("\x1b[1m{line}\x1b[0m"))
     }
 
     fn highlight_char(&self, line: &str, _pos: usize, _kind: CmdKind) -> bool {
         self.set_current_line(line);
-        false
+        true
     }
 }
 
@@ -263,6 +267,14 @@ impl ConditionalEventHandler for QueuedPromptEventHandler {
     }
 }
 
+struct SessionSwitchEventHandler;
+impl ConditionalEventHandler for SessionSwitchEventHandler {
+    fn handle(&self, _evt: &Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
+        SESSION_SWITCH_REQUESTED.store(true, Ordering::Relaxed);
+        Some(Cmd::Interrupt)
+    }
+}
+
 struct CloseTabEventHandler;
 impl ConditionalEventHandler for CloseTabEventHandler {
     fn handle(&self, _evt: &Event, _n: rustyline::RepeatCount, _positive: bool, _ctx: &EventContext) -> Option<Cmd> {
@@ -320,6 +332,7 @@ impl LineEditor {
         );
 
         editor.bind_sequence(KeyEvent(KeyCode::F(5), Modifiers::NONE), EventHandler::Conditional(Box::new(ModelMenuEventHandler)));
+        editor.bind_sequence(KeyEvent(KeyCode::F(6), Modifiers::NONE), EventHandler::Conditional(Box::new(SessionSwitchEventHandler)));
         editor.bind_sequence(KeyEvent(KeyCode::F(4), Modifiers::NONE), EventHandler::Conditional(Box::new(QueuedPromptEventHandler)));
         editor.bind_sequence(KeyEvent(KeyCode::F(3), Modifiers::NONE), EventHandler::Conditional(Box::new(CloseTabEventHandler)));
         editor.bind_sequence(KeyEvent(KeyCode::F(2), Modifiers::NONE), EventHandler::Conditional(Box::new(ThemeMenuEventHandler)));
@@ -381,6 +394,7 @@ impl LineEditor {
             MODEL_MENU_REQUESTED.store(false, Ordering::Relaxed);
             CLOSE_TAB_REQUESTED.store(false, Ordering::Relaxed);
             QUEUED_PROMPT_REQUESTED.store(false, Ordering::Relaxed);
+            SESSION_SWITCH_REQUESTED.store(false, Ordering::Relaxed);
             if let Some(helper) = self.editor.helper_mut() {
                 helper.reset_current_line();
             }
@@ -400,6 +414,19 @@ impl LineEditor {
                     return Ok(ReadOutcome::Submit(line));
                 }
                 Err(ReadlineError::Interrupted) => {
+                    if SESSION_SWITCH_REQUESTED.swap(false, Ordering::Relaxed) {
+                        let draft = self.current_line();
+                        if let Some(path) = std::env::var_os("CLAWIE_TUI_SWITCH") {
+                            if let Ok(id) = std::fs::read_to_string(&path) {
+                                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && std::fs::remove_file(&path).is_ok() {
+                                    self.pending_draft = draft;
+                                    return Ok(ReadOutcome::Submit(format!("/session switch {id}")));
+                                }
+                            }
+                        }
+                        initial_text = draft;
+                        continue;
+                    }
                     if QUEUED_PROMPT_REQUESTED.swap(false, Ordering::Relaxed) {
                         let draft = self.current_line();
                         if let Some(path) = std::env::var_os("CLAWIE_TUI_QUEUE") {
@@ -1344,6 +1371,13 @@ mod tests {
         let _ = helper.highlight("draft", 5);
 
         assert_eq!(helper.current_line(), "draft");
+    }
+
+    #[test]
+    fn typed_text_is_emphasized_without_forcing_a_terminal_color() {
+        let helper = SlashCommandHelper::new(Vec::new());
+        assert_eq!(helper.highlight("hello", 5), "\x1b[1mhello\x1b[0m");
+        assert_eq!(helper.highlight_hint(" world"), "\x1b[2m world\x1b[0m");
     }
 
     #[test]
