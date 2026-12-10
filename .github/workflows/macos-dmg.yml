@@ -1,0 +1,51 @@
+name: macOS disk image
+
+# Builds the same ad-hoc signed disk image as ./scripts/package-macos-app.sh
+# and attaches it to a published GitHub Release as Clawie-macOS.dmg.
+# That stable name is what
+# https://github.com/HoratiuCode/Clawie/releases/latest/download/Clawie-macOS.dmg
+# serves after the first release. The image is not notarized.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout the released commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-clawie/rust
+
+      - name: Build the disk image
+        run: ./scripts/package-macos-app.sh "$RUNNER_TEMP/Clawie-macOS.dmg"
+
+      - name: Keep the disk image on the workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: Clawie-macOS
+          path: ${{ runner.temp }}/Clawie-macOS.dmg
+          if-no-files-found: error
+
+      - name: Attach the disk image to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "$RUNNER_TEMP/Clawie-macOS.dmg" --clobber
